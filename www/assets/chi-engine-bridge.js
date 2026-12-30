@@ -2797,6 +2797,7 @@
         }
         this._aeStepInFlight = false;
         this._aeCachingPass = false;
+        this._aeStepNextDuePerf = 0;
         this._videosPausedForCache = false;
         eng._videoMidSeekStartTs = 0;
         this._lastPlayHeartbeatTs = performance.now();

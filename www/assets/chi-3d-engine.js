@@ -383,6 +383,38 @@ class Chi3DEngine {
     };
     const objDir = pathDir(media.path || '');
 
+    const applyTexFilter = (tex, mode = 'auto') => {
+      if (!tex) return tex;
+      const iw = tex.image?.width || 0;
+      const ih = tex.image?.height || 0;
+      const wantCrisp = mode === 'crisp' || (mode === 'auto' && iw > 0 && ih > 0 && iw <= 128 && ih <= 128);
+      if (wantCrisp) {
+        tex.magFilter = THREE.NearestFilter;
+        tex.minFilter = THREE.NearestFilter;
+        tex.generateMipmaps = false;
+      } else {
+        tex.magFilter = THREE.LinearFilter;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.generateMipmaps = true;
+      }
+      tex.needsUpdate = true;
+      return tex;
+    };
+    const refreshObjTexFilters = (root, mode = 'auto') => {
+      if (!root) return;
+      root.traverse((ch) => {
+        if (!ch.isMesh) return;
+        const ms = Array.isArray(ch.material) ? ch.material : [ch.material];
+        for (const m of ms) {
+          if (!m) continue;
+          if (m.map) applyTexFilter(m.map, mode);
+          if (m.emissiveMap) applyTexFilter(m.emissiveMap, mode);
+        }
+      });
+    };
+    this._applyTexFilter = applyTexFilter;
+    this._refreshObjTexFilters = refreshObjTexFilters;
+
     const makeMediaManager = (baseDir) => {
       const mgr = new THREE.LoadingManager();
       mgr.setURLModifier((u) => {
@@ -401,6 +433,7 @@ class Chi3DEngine {
         return `/media?path=${encodeURIComponent(full)}`;
       });
       mgr.onLoad = () => {
+        if (rec.scene) refreshObjTexFilters(rec.scene, rec.texFilter || 'auto');
         this._assetReadyRev = (this._assetReadyRev || 0) + 1;
         this.tl.requestCompRender();
       };
@@ -483,6 +516,8 @@ class Chi3DEngine {
       const wrap = new THREE.Group();
       wrap.add(normGrp);
       rec.scene = wrap;
+      rec.texFilter = rec.texFilter || 'auto';
+      refreshObjTexFilters(wrap, rec.texFilter);
       rec.status = 'ready';
       this._assetReadyRev = (this._assetReadyRev || 0) + 1;
       this.tl.requestCompRender();
@@ -1132,7 +1167,11 @@ class Chi3DEngine {
     const p0 = this.projectToVp(origin, canvasRect, vpRect);
     const outOfView = p0.z > 1 || p0.z < -1 || p0.x < 12 || p0.x > vpRect.width - 12 || p0.y < 12 || p0.y > vpRect.height - 12;
     if (outOfView) {
-      // Show a crisp clickable directional edge indicator so users can instantly jump back to the selected 3D object!
+      // Never show jumping off-screen chevrons for cameras, ambient lights, or while actively orbiting!
+      if (clip.kind === 'camera' || this._isNavDragging || (clip.kind === 'light' && clip.lightProps?.lightType === 'ambient')) {
+        return '';
+      }
+      // Show a crisp minimal directional edge chevron so users can click to frame the selected 3D object!
       const vcx = vpRect.width * 0.5, vcy = vpRect.height * 0.5;
       let dx = p0.x - vcx, dy = p0.y - vcy;
       if (p0.z > 1) { dx = -dx; dy = -dy; }
@@ -1145,10 +1184,10 @@ class Chi3DEngine {
       const ey = clamp(vcy + uy * t, pad, vpRect.height - pad);
       const ang = (Math.atan2(uy, ux) * 180) / Math.PI;
       return `
-        <g data-3d-focus="1" transform="translate(${ex.toFixed(1)}, ${ey.toFixed(1)})" style="cursor:pointer; pointer-events:all;">
-          <circle r="14" fill="rgba(52,70,197,0.92)" stroke="#ffffff" stroke-width="1.5"/>
+        <g data-3d-focus="1" transform="translate(${ex.toFixed(1)}, ${ey.toFixed(1)})" style="cursor:pointer; pointer-events:all;" aria-label="Focus 3D Object">
+          <circle r="10" fill="rgba(20,24,32,0.72)" stroke="rgba(255,255,255,0.45)" stroke-width="1.2"/>
           <g transform="rotate(${ang.toFixed(1)})">
-            <path d="M -4 -4.5 L 5 0 L -4 4.5 Z" fill="#ffffff"/>
+            <polyline points="-2,-3.8 2.4,0 -2,3.8" fill="none" stroke="#ffffff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
           </g>
         </g>`;
     }
@@ -1449,6 +1488,32 @@ class Chi3DEngine {
     const defaultZ = -this.defaultCamZ();
     const showGridNow = this.shouldShowFloorGrid(isExport);
 
+    const curTheme = document.body?.dataset?.chiTheme || 'dark';
+    const isWhiteTheme = curTheme === 'white';
+    const isGrayTheme = curTheme === 'gray';
+    const rawCompBg = String(tl.comp.bgColor || '').toLowerCase();
+    const isDefaultBg = !rawCompBg || rawCompBg === 'transparent' || rawCompBg === '#000' || rawCompBg === '#000000';
+    const useTheme3DBg = !isExport && (tl.showTransparencyGrid || isDefaultBg);
+    let bgIsLight = false;
+    if (useTheme3DBg) {
+      bgIsLight = isWhiteTheme;
+    } else if (/^#[0-9a-f]{6}$/i.test(rawCompBg)) {
+      const n = parseInt(rawCompBg.slice(1), 16);
+      const lum = (((n >> 16) & 255) * 299 + ((n >> 8) & 255) * 587 + (n & 255) * 114) / 1000;
+      bgIsLight = lum > 140;
+    }
+    const gridKey = `${curTheme}|${bgIsLight ? 'L' : 'D'}`;
+    if (this._gridTheme !== gridKey) {
+      this._gridTheme = gridKey;
+      const centerCol = bgIsLight ? 0x9aa4b2 : (isGrayTheme ? 0x525b68 : 0x33475e);
+      const gridCol = bgIsLight ? 0xd2d7df : (isGrayTheme ? 0x3b414c : 0x1e2530);
+      this.gridHelper.geometry?.dispose?.();
+      this.gridHelper.material?.dispose?.();
+      this.gridHelper = new THREE.GridHelper(3200, 24, centerCol, gridCol);
+      this.gridHelper.position.y = -360;
+      this._wireMat.color.setHex(bgIsLight ? 0x334155 : 0x94a3b8);
+    }
+
     if (this.viewMode === 'active' || isExport) {
       if (activeCamClip) {
         const cp = { ...defaultCameraProps(), ...(activeCamClip.cameraProps || {}) };
@@ -1546,29 +1611,6 @@ class Chi3DEngine {
     });
 
     const shadeMode = isExport ? 'rendered' : (this.shadingMode || 'material');
-    const curTheme = document.body?.dataset?.chiTheme || 'dark';
-    const isWhiteTheme = curTheme === 'white';
-    const isGrayTheme = curTheme === 'gray';
-    const isTransComp = Boolean(tl.showTransparencyGrid || !tl.comp.bgColor || tl.comp.bgColor === 'transparent');
-    let bgIsLight = false;
-    if (!isExport && isTransComp) {
-      bgIsLight = isWhiteTheme;
-    } else if (tl.comp.bgColor && /^#[0-9a-f]{6}$/i.test(tl.comp.bgColor)) {
-      const n = parseInt(tl.comp.bgColor.slice(1), 16);
-      const lum = (((n >> 16) & 255) * 299 + ((n >> 8) & 255) * 587 + (n & 255) * 114) / 1000;
-      bgIsLight = lum > 140;
-    }
-    const gridKey = `${curTheme}|${bgIsLight ? 'L' : 'D'}`;
-    if (this._gridTheme !== gridKey) {
-      this._gridTheme = gridKey;
-      const centerCol = bgIsLight ? 0x94a3b8 : 0x3b5978;
-      const gridCol = bgIsLight ? 0xc2c8d2 : (isGrayTheme ? 0x2f3540 : 0x1e2530);
-      this.gridHelper.geometry?.dispose?.();
-      this.gridHelper.material?.dispose?.();
-      this.gridHelper = new THREE.GridHelper(3200, 24, centerCol, gridCol);
-      this.gridHelper.position.y = -360;
-      this._wireMat.color.setHex(bgIsLight ? 0x334155 : 0x94a3b8);
-    }
 
     const showLightHelpers = !isExport && (this.shouldShowFloorGrid(isExport) || tl.getPrimarySelectedClip?.()?.kind === 'light');
     const useSceneLights = shadeMode === 'rendered' && userLights.length > 0;
@@ -1668,8 +1710,13 @@ class Chi3DEngine {
                 const cloned = loaded.clone(true);
                 const origMats = [];
                 cloned.traverse((ch) => { if (ch.isMesh) origMats.push(ch.material); });
-                inst = { src: loaded, obj: cloned, origMats };
+                inst = { src: loaded, obj: cloned, origMats, texFilter: '' };
                 this._modelInstances.set(clip.id, inst);
+              }
+              const wantFilter = mp.texFilter || 'auto';
+              if (inst.texFilter !== wantFilter && typeof this._refreshObjTexFilters === 'function') {
+                inst.texFilter = wantFilter;
+                this._refreshObjTexFilters(inst.obj, wantFilter);
               }
               if (shadeMode !== 'solid' && shadeMode !== 'wireframe') {
                 let mi = 0;
@@ -1832,8 +1879,8 @@ class Chi3DEngine {
       }
     }
 
-    if (!isExport && (tl.showTransparencyGrid || !tl.comp.bgColor || tl.comp.bgColor === 'transparent')) {
-      const calmHex = isWhiteTheme ? 0xdde1e7 : (isGrayTheme ? 0x25282e : 0x16181d);
+    if (useTheme3DBg) {
+      const calmHex = isWhiteTheme ? 0xf1f3f6 : (isGrayTheme ? 0x2b2f36 : 0x121418);
       renderer.setClearColor(calmHex, 1);
     } else {
       renderer.setClearColor(0x000000, 0);
@@ -1899,7 +1946,15 @@ function install3DEngine() {
       });
     }
     const gridBtn = document.getElementById('chi-3d-grid-btn');
-    if (gridBtn) gridBtn.classList.toggle('active', Boolean(eng.showGrid));
+    if (gridBtn) {
+      gridBtn.style.display = active3d ? 'inline-flex' : 'none';
+      gridBtn.classList.toggle('active', Boolean(eng.showGrid));
+    }
+    const viewSel = document.getElementById('chi-3d-view');
+    if (viewSel) {
+      viewSel.style.display = active3d ? 'inline-block' : 'none';
+      viewSel.value = eng.viewMode || 'active';
+    }
     document.querySelectorAll('[data-3dshade]').forEach((b) => {
       b.classList.toggle('active', b.dataset['3dshade'] === (eng.shadingMode || 'material'));
     });
@@ -2462,7 +2517,14 @@ function install3DEngine() {
                 <label class="tl-prop-field"><span>M</span><input id="chi-m3-met" type="number" min="0" max="1" step="0.05" value="${(mp.metalness ?? 0.25).toFixed(2)}"></label>
                 <label class="tl-prop-field"><span>R</span><input id="chi-m3-rgh" type="number" min="0.02" max="1" step="0.05" value="${(mp.roughness ?? 0.35).toFixed(2)}"></label>
               </div>
-            </div>` : `<div style="font-size:10.5px; color:var(--chi-accent);">${g === 'obj' ? 'OBJ 3D Mesh Loaded' : 'GLB / GLTF 3D Mesh Loaded'}</div>`}
+            </div>` : `
+            <div class="tl-prop-row"><span class="tl-prop-lbl">Textures</span>
+              <select id="chi-m3-texf" class="tl-select" style="width:120px;">
+                <option value="auto" ${(mp.texFilter || 'auto') === 'auto' ? 'selected' : ''}>Auto</option>
+                <option value="crisp" ${mp.texFilter === 'crisp' ? 'selected' : ''}>Crisp (Pixel)</option>
+                <option value="smooth" ${mp.texFilter === 'smooth' ? 'selected' : ''}>Smooth</option>
+              </select>
+            </div>`}
           <div class="tl-prop-row"><span class="tl-prop-lbl">Auto Spin Y</span>
             <label class="tl-prop-field"><input id="chi-m3-spin" type="number" step="5" value="${Math.round(mp.autoSpinY || 0)}"><span>°/s</span></label>
           </div>
@@ -2477,6 +2539,7 @@ function install3DEngine() {
         if (rerender) { this.renderFxDrawer(); this.renderContextBar?.(); }
       };
       sec.querySelector('#chi-m3-geom')?.addEventListener('change', (e) => { this.pushUndo(); setM('geomType', e.target.value, true); });
+      sec.querySelector('#chi-m3-texf')?.addEventListener('change', (e) => { this.pushUndo(); setM('texFilter', e.target.value); });
       sec.querySelector('#chi-m3-col')?.addEventListener('input', (e) => setM('color', e.target.value));
       sec.querySelector('#chi-m3-wire')?.addEventListener('change', (e) => { this.pushUndo(); setM('wireframe', e.target.checked); });
       sec.querySelector('#chi-m3-flat')?.addEventListener('change', (e) => { this.pushUndo(); setM('flatShading', e.target.checked); });
@@ -3305,7 +3368,6 @@ function install3DEngine() {
             <button type="button" class="c3g-btn" data-nav-act="pan" title="Pan 3D View (drag)"><i class="ph ph-hand"></i></button>
             <button type="button" class="c3g-btn" data-nav-act="focus" title="Focus Selected 3D Object (/)"><i class="ph ph-crosshair-simple"></i></button>
             <button type="button" class="c3g-btn" data-nav-act="camera" title="Toggle Active Camera / Custom View"><i class="ph ph-video-camera"></i></button>
-            <button type="button" class="c3g-btn" data-nav-act="grid" title="Toggle 3D Floor Grid"><i class="ph ph-grid-four"></i></button>
           </div>
         `;
         monVp.appendChild(gz);
@@ -3545,85 +3607,40 @@ function install3DEngine() {
       const origName = camClip.name;
       const draft = { ...cpOrig };
 
-      const getFilmSpan = (fs, mode) => {
-        if (mode === 'vertical') return fs / Math.max(0.2, aspect);
-        if (mode === 'diagonal') return Math.hypot(fs, fs / Math.max(0.2, aspect));
-        return fs;
-      };
-      const getCompRef = (mode) => (mode === 'vertical' ? compH : mode === 'diagonal' ? Math.hypot(compW, compH) : compW);
-      const flToZoom = (fl, fs, mode) => (fl / Math.max(1, getFilmSpan(fs, mode))) * getCompRef(mode);
-      const zoomToFl = (zm, fs, mode) => (zm / Math.max(1, getCompRef(mode))) * getFilmSpan(fs, mode);
-      const flToAov = (fl, fs, mode) => (2 * Math.atan(getFilmSpan(fs, mode) / (2 * Math.max(1, fl))) * 180) / Math.PI;
-      const aovToFl = (aov, fs, mode) => getFilmSpan(fs, mode) / (2 * Math.tan((clamp(aov, 3, 160) * Math.PI) / 360));
-
       const bg = document.createElement('div');
       bg.id = 'chi-cam-modal-bg';
       bg.className = 'tl-modal-backdrop';
       bg.style.zIndex = '99992';
       bg.innerHTML = `
-        <div class="chi-cam-modal" role="dialog" aria-modal="true" aria-label="Camera Settings">
-          <div class="chi-cam-hdr"><span>Camera Settings</span><button type="button" id="cc-x" class="tl-btn" style="height:20px; width:20px; padding:0;">✕</button></div>
-          <div class="chi-cam-body">
-            <div class="chi-cam-top">
-              <div class="chi-cam-field"><label>Type</label>
-                <select id="cc-type">
-                  <option value="one" ${!draft.twoNode ? 'selected' : ''}>One-Node Camera</option>
-                  <option value="two" ${draft.twoNode ? 'selected' : ''}>Two-Node Camera</option>
-                </select>
-              </div>
-              <div class="chi-cam-field"><label>Name</label><input id="cc-name" type="text" value="${(camClip.name || 'Camera 1').replace(/"/g, '&quot;')}"></div>
-              <div class="chi-cam-field"><label>Measure</label>
-                <select id="cc-meas">
-                  <option value="horizontal" ${draft.measureFilm === 'horizontal' ? 'selected' : ''}>Horizontally</option>
-                  <option value="vertical" ${draft.measureFilm === 'vertical' ? 'selected' : ''}>Vertically</option>
-                  <option value="diagonal" ${draft.measureFilm === 'diagonal' ? 'selected' : ''}>Diagonally</option>
-                </select>
-              </div>
-              <div class="chi-cam-field"><label>Preset</label>
-                <select id="cc-preset">
-                  ${CAMERA_LENS_PRESETS.map((p) => `<option value="${p.focalLength}" ${Math.abs(p.focalLength - draft.focalLength) < 1.2 ? 'selected' : ''}>${p.label}</option>`).join('')}
-                  <option value="custom" ${CAMERA_LENS_PRESETS.every((p) => Math.abs(p.focalLength - draft.focalLength) >= 1.2) ? 'selected' : ''}>Custom</option>
-                </select>
-              </div>
+        <div class="chi-cam-modal" role="dialog" aria-modal="true" aria-label="Camera Settings" style="width:360px;">
+          <div class="chi-cam-hdr"><span>Camera</span><button type="button" id="cc-x" class="tl-btn" style="height:20px; width:20px; padding:0;">✕</button></div>
+          <div class="chi-cam-body" style="gap:9px; padding:14px;">
+            <div class="chi-cam-field"><label style="width:92px;">Name</label><input id="cc-name" type="text" value="${(camClip.name || 'Camera 1').replace(/"/g, '&quot;')}"></div>
+            <div class="chi-cam-field"><label style="width:92px;">Type</label>
+              <select id="cc-type">
+                <option value="one" ${!draft.twoNode ? 'selected' : ''}>One-Node</option>
+                <option value="two" ${draft.twoNode ? 'selected' : ''}>Two-Node</option>
+              </select>
             </div>
-            <div class="chi-cam-diagram-box">
-              <svg id="cc-svg" viewBox="0 0 540 160" width="100%" height="150" aria-hidden="true" style="display:block;">
-                <g fill="none" stroke="currentColor" stroke-opacity="0.32" stroke-width="1.4">
-                  <circle cx="96" cy="40" r="24"/><circle cx="140" cy="40" r="24"/>
-                  <rect x="64" y="64" width="110" height="58" rx="4"/>
-                  <rect x="174" y="76" width="24" height="34" rx="2"/>
-                  <line x1="208" y1="16" x2="208" y2="148" stroke-dasharray="3 3"/>
-                  <line x1="76" y1="74" x2="432" y2="132" stroke-opacity="0.58"/>
-                  <line x1="76" y1="112" x2="432" y2="34" stroke-opacity="0.58"/>
-                  <line x1="76" y1="74" x2="76" y2="112" stroke-opacity="0.72"/>
-                  <line x1="432" y1="34" x2="432" y2="132" stroke-opacity="0.72"/>
-                  <line id="cc-focus-line" x1="392" y1="42" x2="392" y2="124" stroke="#5aa9ff" stroke-dasharray="4 3" stroke-opacity="0.8"/>
-                  <circle cx="208" cy="83" r="3.5" fill="currentColor" fill-opacity="0.7"/>
-                </g>
-                <rect x="78" y="84" width="100" height="17" rx="3" fill="var(--tl-bg,#121418)" fill-opacity="0.92"/>
-                <text x="128" y="96" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10" fill="currentColor" fill-opacity="0.88">Film: <tspan id="cc-dg-film" fill="#5aa9ff">${draft.filmSize.toFixed(1)} mm</tspan></text>
-                <text x="142" y="142" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10" fill="currentColor" fill-opacity="0.88">Focal: <tspan id="cc-dg-fl" fill="#5aa9ff">${draft.focalLength.toFixed(1)} mm</tspan></text>
-                <text x="320" y="24" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10" fill="currentColor" fill-opacity="0.88">Zoom: <tspan id="cc-dg-zm" fill="#5aa9ff">${Math.round(flToZoom(draft.focalLength, draft.filmSize, draft.measureFilm))} px</tspan></text>
-                <rect x="274" y="75" width="92" height="18" rx="3" fill="var(--tl-bg,#121418)" fill-opacity="0.92"/>
-                <text x="320" y="88" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10" fill="currentColor" fill-opacity="0.88">AoV: <tspan id="cc-dg-aov" fill="#5aa9ff">${flToAov(draft.focalLength, draft.filmSize, draft.measureFilm).toFixed(2)}°</tspan></text>
-                <text x="486" y="86" text-anchor="middle" font-family="Geist Mono, monospace" font-size="9.5" fill="currentColor" fill-opacity="0.72">${compW}×${compH}</text>
-              </svg>
+            <div class="chi-cam-field"><label style="width:92px;">Lens</label>
+              <select id="cc-preset">
+                ${CAMERA_LENS_PRESETS.map((p) => `<option value="${p.focalLength}" ${Math.abs(p.focalLength - draft.focalLength) < 1.2 ? 'selected' : ''}>${p.label}</option>`).join('')}
+                <option value="custom" ${CAMERA_LENS_PRESETS.every((p) => Math.abs(p.focalLength - draft.focalLength) >= 1.2) ? 'selected' : ''}>Custom</option>
+              </select>
             </div>
-            <div class="chi-cam-metrics">
-              <div class="chi-cam-field"><label>Film Size</label><input id="cc-film" type="number" min="8" max="70" step="0.5" value="${draft.filmSize.toFixed(2)}"></div>
-              <div class="chi-cam-field"><label>Focal Length</label><input id="cc-fl" type="number" min="5" max="500" step="0.5" value="${draft.focalLength.toFixed(2)}"></div>
-              <div class="chi-cam-field"><label>Zoom (px)</label><input id="cc-zoom" type="number" min="50" max="25000" step="10" value="${Math.round(flToZoom(draft.focalLength, draft.filmSize, draft.measureFilm))}"></div>
-              <div class="chi-cam-field"><label>Angle of View</label><input id="cc-aov" type="number" min="3" max="155" step="0.2" value="${flToAov(draft.focalLength, draft.filmSize, draft.measureFilm).toFixed(2)}"></div>
-              <div class="chi-cam-field"><label style="width:auto; display:flex; align-items:center; gap:5px; color:var(--tl-text-bright);"><input id="cc-dof" type="checkbox" ${draft.dofEnabled ? 'checked' : ''}>Enable Depth of Field</label></div>
-              <div class="chi-cam-field"><label style="width:auto; display:flex; align-items:center; gap:5px; color:var(--tl-text-bright);"><input id="cc-lock" type="checkbox" ${draft.lockToZoom ? 'checked' : ''}>Lock to Zoom</label></div>
-              <div class="chi-cam-field"><label>Focus Dist</label><input id="cc-fdist" type="number" min="10" max="25000" step="10" value="${Math.round(draft.focusDist)}"></div>
-              <div class="chi-cam-field"><label>Aperture (px)</label><input id="cc-ap" type="number" min="0" max="400" step="1" value="${(+draft.aperture).toFixed(1)}"></div>
-              <div class="chi-cam-field"><label>F-Stop</label><input id="cc-fstop" type="number" min="0.7" max="64" step="0.1" value="${(+draft.fStop).toFixed(1)}"></div>
-              <div class="chi-cam-field"><label>Blur Level %</label><input id="cc-blvl" type="number" min="0" max="300" step="5" value="${Math.round(draft.blurLevel)}"></div>
+            <div class="chi-cam-field"><label style="width:92px;">Focal (mm)</label><input id="cc-fl" type="number" min="5" max="500" step="0.5" value="${draft.focalLength.toFixed(1)}"></div>
+            <div class="chi-cam-field"><label style="width:92px;">Film (mm)</label><input id="cc-film" type="number" min="8" max="70" step="0.5" value="${draft.filmSize.toFixed(1)}"></div>
+            <div style="height:1px; background:var(--tl-border,#2b2f38); margin:2px 0;"></div>
+            <div class="chi-cam-field" style="gap:8px;">
+              <label style="width:92px;">Depth of Field</label>
+              <input id="cc-dof" type="checkbox" ${draft.dofEnabled ? 'checked' : ''} style="width:15px; height:15px; flex:0 0 15px; min-width:15px; cursor:pointer; accent-color:var(--chi-accent,#3446c5);">
             </div>
+            <div class="chi-cam-field"><label style="width:92px;">Focus Dist</label><input id="cc-fdist" type="number" min="10" max="25000" step="10" value="${Math.round(draft.focusDist)}"></div>
+            <div class="chi-cam-field"><label style="width:92px;">Aperture</label><input id="cc-ap" type="number" min="0" max="400" step="1" value="${(+draft.aperture).toFixed(1)}"></div>
+            <div class="chi-cam-field"><label style="width:92px;">Blur %</label><input id="cc-blvl" type="number" min="0" max="300" step="5" value="${Math.round(draft.blurLevel)}"></div>
           </div>
           <div class="chi-cam-ftr">
-            <label style="display:inline-flex; align-items:center; gap:6px; font-size:11px; cursor:pointer;"><input id="cc-prev" type="checkbox" checked>Preview</label>
+            <div></div>
             <div style="display:flex; gap:8px;">
               <button type="button" id="cc-cancel" class="tl-btn" style="height:26px; padding:0 14px;">Cancel</button>
               <button type="button" id="cc-ok" class="tl-btn primary" style="height:26px; padding:0 16px;">OK</button>
@@ -3634,55 +3651,25 @@ function install3DEngine() {
       document.body.appendChild(bg);
 
       const $ = (s) => bg.querySelector(s);
-      const syncDiagram = (source = '') => {
-        const zm = flToZoom(draft.focalLength, draft.filmSize, draft.measureFilm);
-        const aov = flToAov(draft.focalLength, draft.filmSize, draft.measureFilm);
+      const applyPrev = () => {
         draft.fov = focalToVertFovDeg(draft.focalLength, draft.filmSize, aspect);
-        if (draft.lockToZoom) draft.focusDist = Math.round(zm);
-        draft.fStop = draft.aperture > 0.01 ? +(Math.max(0.7, Math.min(64, (draft.focalLength / draft.aperture) * 2.8))).toFixed(1) : 64;
-        if (source !== 'fl') $('#cc-fl').value = draft.focalLength.toFixed(2);
-        if (source !== 'zoom') $('#cc-zoom').value = String(Math.round(zm));
-        if (source !== 'aov') $('#cc-aov').value = aov.toFixed(2);
-        if (source !== 'film') $('#cc-film').value = draft.filmSize.toFixed(2);
-        if (source !== 'fdist') $('#cc-fdist').value = String(Math.round(draft.focusDist));
-        if (source !== 'ap') $('#cc-ap').value = draft.aperture.toFixed(1);
-        if (source !== 'fstop') $('#cc-fstop').value = draft.fStop.toFixed(1);
-        $('#cc-dg-film').textContent = `${draft.filmSize.toFixed(1)} mm`;
-        $('#cc-dg-fl').textContent = `${draft.focalLength.toFixed(1)} mm`;
-        $('#cc-dg-zm').textContent = `${Math.round(zm)} px`;
-        $('#cc-dg-aov').textContent = `${aov.toFixed(2)}°`;
-        const fx = clamp(250 + (draft.focusDist / Math.max(100, zm)) * 145, 232, 428);
-        $('#cc-focus-line').setAttribute('x1', fx.toFixed(1));
-        $('#cc-focus-line').setAttribute('x2', fx.toFixed(1));
-        if ($('#cc-prev').checked) {
-          camClip.cameraProps = { ...draft };
-          this.requestCompRender();
-        }
+        camClip.cameraProps = { ...draft };
+        this.requestCompRender();
       };
-
-      $('#cc-type').onchange = (e) => { draft.twoNode = e.target.value === 'two'; syncDiagram(); };
-      $('#cc-meas').onchange = (e) => { draft.measureFilm = e.target.value; syncDiagram(); };
+      $('#cc-type').onchange = (e) => { draft.twoNode = e.target.value === 'two'; applyPrev(); };
       $('#cc-preset').onchange = (e) => {
         if (e.target.value !== 'custom') {
           draft.focalLength = clamp(parseFloat(e.target.value) || 50, 5, 500);
-          syncDiagram('preset');
+          $('#cc-fl').value = draft.focalLength.toFixed(1);
+          applyPrev();
         }
       };
-      $('#cc-film').oninput = () => { draft.filmSize = clamp(parseFloat($('#cc-film').value) || 36, 8, 70); syncDiagram('film'); };
-      $('#cc-fl').oninput = () => { draft.focalLength = clamp(parseFloat($('#cc-fl').value) || 50, 5, 500); syncDiagram('fl'); };
-      $('#cc-zoom').oninput = () => { draft.focalLength = clamp(zoomToFl(parseFloat($('#cc-zoom').value) || 1000, draft.filmSize, draft.measureFilm), 5, 500); syncDiagram('zoom'); };
-      $('#cc-aov').oninput = () => { draft.focalLength = clamp(aovToFl(parseFloat($('#cc-aov').value) || 40, draft.filmSize, draft.measureFilm), 5, 500); syncDiagram('aov'); };
-      $('#cc-dof').onchange = (e) => { draft.dofEnabled = e.target.checked; syncDiagram(); };
-      $('#cc-lock').onchange = (e) => { draft.lockToZoom = e.target.checked; syncDiagram(); };
-      $('#cc-fdist').oninput = () => { draft.focusDist = clamp(parseFloat($('#cc-fdist').value) || 100, 10, 25000); syncDiagram('fdist'); };
-      $('#cc-ap').oninput = () => { draft.aperture = clamp(parseFloat($('#cc-ap').value) || 0, 0, 400); syncDiagram('ap'); };
-      $('#cc-fstop').oninput = () => {
-        const fs = clamp(parseFloat($('#cc-fstop').value) || 5.6, 0.7, 64);
-        draft.fStop = fs;
-        draft.aperture = clamp((draft.focalLength / fs) * 2.8, 0, 400);
-        syncDiagram('fstop');
-      };
-      $('#cc-blvl').oninput = () => { draft.blurLevel = clamp(parseFloat($('#cc-blvl').value) || 100, 0, 300); syncDiagram(); };
+      $('#cc-fl').oninput = () => { draft.focalLength = clamp(parseFloat($('#cc-fl').value) || 50, 5, 500); applyPrev(); };
+      $('#cc-film').oninput = () => { draft.filmSize = clamp(parseFloat($('#cc-film').value) || 36, 8, 70); applyPrev(); };
+      $('#cc-dof').onchange = (e) => { draft.dofEnabled = e.target.checked; applyPrev(); };
+      $('#cc-fdist').oninput = () => { draft.focusDist = clamp(parseFloat($('#cc-fdist').value) || 100, 10, 25000); applyPrev(); };
+      $('#cc-ap').oninput = () => { draft.aperture = clamp(parseFloat($('#cc-ap').value) || 0, 0, 400); applyPrev(); };
+      $('#cc-blvl').oninput = () => { draft.blurLevel = clamp(parseFloat($('#cc-blvl').value) || 100, 0, 300); applyPrev(); };
 
       const close = (save) => {
         if (save) {

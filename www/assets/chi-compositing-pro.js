@@ -1557,7 +1557,9 @@
           tl.requestCompRender();
           tl.showToast(`Guides: ${names[tl.guideMode]}`, 1000);
         };
-        monRight.insertBefore(gBtn, monRight.firstChild);
+        const gridAnchor = document.getElementById('chi-3d-grid-btn');
+        if (gridAnchor && gridAnchor.parentNode === monRight) monRight.insertBefore(gBtn, gridAnchor);
+        else monRight.insertBefore(gBtn, monRight.firstChild);
 
         // Minimal AE Transparency Grid toggle button (checkerboard behind transparent comp pixels!)
         if (!document.getElementById('chi-trans-grid-btn')) {
@@ -1943,6 +1945,170 @@
         document.getElementById('chi-guides-btn')?.click();
       }
     });
+
+    // Pre-Render a nested Pre-Comp layer to video, import into Media Bin, and replace ONLY the timeline layer
+    // while keeping the original composition intact in the Media Bin!
+    tl.preRenderCompClip = async function (clip) {
+      if (!clip || clip.kind !== 'precomp' || !clip.preCompId) return false;
+      const pc = (this.preComps || []).find((p) => p.id === clip.preCompId);
+      if (!pc) return false;
+
+      const safeName = String(pc.name || 'precomp').replace(/[^a-z0-9_\- ]+/gi, '_').trim() || 'precomp';
+      let outPath = null;
+      try {
+        const pickRes = await fetch('/api/export/pick-path', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ext: 'mp4', defaultName: `${safeName}_prerender` }),
+        });
+        const pickJson = await pickRes.json();
+        outPath = pickJson?.path || null;
+      } catch {}
+      if (!outPath) return false;
+
+      const prevActiveId = this.activeCompId || 'root';
+      const origClipSnapshot = {
+        id: clip.id,
+        trackId: clip.trackId,
+        start: clip.start,
+        duration: clip.duration,
+        trimIn: 0,
+        speed: clip.speed ?? 1,
+        volume: clip.volume ?? 1,
+        fadeIn: clip.fadeIn ?? 0,
+        fadeOut: clip.fadeOut ?? 0,
+        parentId: clip.parentId || null,
+        is3D: Boolean(clip.is3D),
+        transform: JSON.parse(JSON.stringify(clip.transform || {})),
+        keyframes: JSON.parse(JSON.stringify(clip.keyframes || {})),
+        effects: JSON.parse(JSON.stringify(clip.effects || [])),
+        masks: JSON.parse(JSON.stringify(clip.masks || [])),
+        selectedEffectIdx: clip.selectedEffectIdx || 0,
+        separatePosition: Boolean(clip.separatePosition),
+        separateScale: Boolean(clip.separateScale),
+        separateRotation: Boolean(clip.separateRotation),
+      };
+
+      const pill = document.createElement('div');
+      pill.id = 'chi-prerender-pill';
+      pill.style.cssText = 'position:fixed;right:18px;bottom:18px;z-index:99999;padding:8px 14px;border-radius:7px;background:var(--tl-panel,#181a1f);border:1px solid var(--tl-border,#323640);color:var(--tl-text-bright,#f1f5f9);font-family:Geist Mono,monospace;font-size:11px;box-shadow:0 8px 24px rgba(0,0,0,0.35);';
+      pill.textContent = `Pre-rendering ${pc.name}... 0%`;
+      document.body.appendChild(pill);
+
+      this.pause();
+      let sessionId = null;
+      try {
+        // Switch temporarily into the composition to render it cleanly at full resolution
+        if (prevActiveId !== pc.id) this.switchActiveComp(pc.id);
+        const w = Math.max(16, (this.comp.width || 1920) & ~1);
+        const h = Math.max(16, (this.comp.height || 1080) & ~1);
+        const fps = Math.max(1, Math.round(this.comp.fps || 30));
+        const dur = Math.max(0.1, Number(this.comp.duration) || 5);
+        const totalFrames = Math.max(1, Math.ceil(dur * fps));
+
+        const startRes = await fetch('/api/export/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            outputPath: outPath,
+            width: w,
+            height: h,
+            fps,
+            codec: 'h264',
+            bitrate: '16M',
+            quality: 'high',
+            hasAudio: false,
+            keepAlpha: false,
+          }),
+        });
+        const startJson = await startRes.json();
+        if (!startJson?.sessionId) throw new Error(startJson?.error || 'Export start failed');
+        sessionId = startJson.sessionId;
+
+        const readCanvas = document.createElement('canvas');
+        readCanvas.width = w; readCanvas.height = h;
+        const readCtx = readCanvas.getContext('2d', { willReadFrequently: true });
+
+        for (let f = 0; f < totalFrames; f++) {
+          const t = f / fps;
+          await this.chiEngine?.seekAllVideosToTime?.(t);
+          this.renderFrameAt(t, true);
+          readCtx.clearRect(0, 0, w, h);
+          readCtx.drawImage(this.compCanvas, 0, 0, w, h);
+          const rgba = readCtx.getImageData(0, 0, w, h).data;
+          const fr = await fetch(`/api/export/frame?id=${encodeURIComponent(sessionId)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: rgba,
+          });
+          if (!fr.ok) throw new Error('Frame write failed');
+          if (f % 4 === 0 || f === totalFrames - 1) {
+            const pct = Math.round(((f + 1) / totalFrames) * 100);
+            pill.textContent = `Pre-rendering ${pc.name}... ${pct}%`;
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        }
+
+        const finRes = await fetch(`/api/export/finish?id=${encodeURIComponent(sessionId)}`, { method: 'POST' });
+        const finJson = await finRes.json();
+        sessionId = null;
+        if (!finJson?.ok) throw new Error(finJson?.error || 'Export finish failed');
+
+        // Restore parent composition! Original preComp remains untouched in Media Bin!
+        if ((this.activeCompId || 'root') !== prevActiveId) this.switchActiveComp(prevActiveId);
+
+        const mediaUrl = `/media?path=${encodeURIComponent(finJson.outputPath)}`;
+        const baseFile = finJson.outputPath.split(/[\\/]/).pop() || `${safeName}_prerender.mp4`;
+        const mediaId = uid('med');
+        const newMedia = {
+          id: mediaId,
+          kind: 'video',
+          name: baseFile,
+          path: finJson.outputPath,
+          url: mediaUrl,
+          width: w,
+          height: h,
+          fps,
+          duration: dur,
+          hasAudio: false,
+          preRenderedFromCompId: pc.id,
+        };
+        this.mediaBin.push(newMedia);
+        this.preloadMediaElement?.(newMedia);
+
+        // Replace ONLY this timeline layer with the pre-rendered video clip
+        this.pushUndo('Pre-Render Comp');
+        const liveIdx = this.clips.findIndex((c) => c.id === origClipSnapshot.id);
+        const videoClip = {
+          ...origClipSnapshot,
+          mediaId,
+          kind: 'video',
+          name: baseFile,
+          sourceDuration: dur,
+          preCompId: null,
+        };
+        if (liveIdx !== -1) this.clips[liveIdx] = videoClip;
+        else this.clips.push(videoClip);
+
+        this.selectSingleClip(videoClip.id);
+        this.renderAll();
+        this.requestCompRender();
+        this.showToast?.(`Pre-rendered ${pc.name}`, 1800);
+        return true;
+      } catch (e) {
+        if (sessionId) {
+          try { await fetch(`/api/export/cancel?id=${encodeURIComponent(sessionId)}`, { method: 'POST' }); } catch {}
+        }
+        if ((this.activeCompId || 'root') !== prevActiveId) {
+          try { this.switchActiveComp(prevActiveId); } catch {}
+        }
+        console.error('[Pre-Render failed]', e);
+        this.showToast?.(`Pre-render failed: ${e.message || e}`, 2600);
+        return false;
+      } finally {
+        pill.remove();
+      }
+    };
 
     // Preserve preComps when loading a .chi project & reset precomp cache cleanly
     const origLoadJson = tl.loadProjectJson.bind(tl);

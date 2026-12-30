@@ -5017,8 +5017,39 @@ body[data-chi-theme="white"] .chi-bin-row.active-comp {
   background: rgba(var(--chi-accent-rgb), 0.14) !important;
   color: #0f172a !important;
 }
+body[data-chi-theme="white"] .tl-bin-item.selected .tl-bin-name,
+body[data-chi-theme="white"] .chi-bin-row.selected .tl-bin-name,
+body[data-chi-theme="white"] .chi-bin-row.selected .chi-bin-folder-name {
+  color: #0f172a !important;
+}
+body[data-chi-theme="white"] .tl-bin-item.selected .tl-bin-sub,
+body[data-chi-theme="white"] .chi-bin-row.selected .chi-bin-size {
+  color: #475569 !important;
+}
 body[data-chi-theme="white"] .chi-bin-size {
   color: #64748b !important;
+}
+.chi-3d-toolbar {
+  position: relative !important;
+  justify-content: center !important;
+  gap: 8px !important;
+  padding-right: 38px !important;
+  padding-left: 38px !important;
+}
+#chi-3d-exit-btn {
+  position: absolute !important;
+  right: 8px !important;
+  top: 50% !important;
+  transform: translateY(-50%) !important;
+}
+#chi-3d-space-seg .chi-3d-seg-btn {
+  width: 26px !important;
+  height: 22px !important;
+  padding: 0 !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  font-size: 13px !important;
 }
 
 /* 5. After Effects Timeline Bottom Footer (Switches / Modes / Parent Toggle Bar) */

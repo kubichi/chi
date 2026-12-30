@@ -1513,29 +1513,13 @@
           <div class="chi-v-resizer" id="chi-bin-resizer" title="Drag to resize Project Bin"></div>
 
           <div class="tl-monitor-col">
-            <!-- DEDICATED ADVANCED 3D TOOLBAR (Shown in 3D Mode or when 3D layers exist) -->
+            <!-- DEDICATED ADVANCED 3D TOOLBAR (Centered, minimal!) -->
             <div class="chi-3d-toolbar" id="chi-3d-toolbar" style="display:none;">
-              <div class="chi-3d-tb-group" id="chi-3d-gizmo-modes" title="3D Transform Gizmo">
-                <button type="button" class="tl-btn icon active" data-3dgizmo="translate" title="Move (1 / G)"><i class="ph ph-arrows-out-cardinal"></i></button>
-                <button type="button" class="tl-btn icon" data-3dgizmo="rotate" title="Rotate (2 / R)"><i class="ph ph-arrows-clockwise"></i></button>
-                <button type="button" class="tl-btn icon" data-3dgizmo="scale" title="Scale (3)"><i class="ph ph-arrows-out"></i></button>
-              </div>
               <div class="chi-3d-seg" id="chi-3d-space-seg" title="Gizmo Coordinate Space">
-                <button type="button" class="chi-3d-seg-btn active" data-3dspace="local" title="Local Space">Local</button>
-                <button type="button" class="chi-3d-seg-btn" data-3dspace="world" title="World Space">World</button>
-                <button type="button" class="chi-3d-seg-btn" data-3dspace="view" title="View Space">View</button>
+                <button type="button" class="chi-3d-seg-btn active" data-3dspace="local" title="Local Space"><i class="ph ph-cube"></i></button>
+                <button type="button" class="chi-3d-seg-btn" data-3dspace="world" title="World Space"><i class="ph ph-globe-simple"></i></button>
+                <button type="button" class="chi-3d-seg-btn" data-3dspace="view" title="View Space"><i class="ph ph-eye"></i></button>
               </div>
-              <span class="tl-sep"></span>
-              <select id="chi-3d-view" class="tl-select" title="3D Viewport Camera View">
-                <option value="active" selected>Active Camera</option>
-                <option value="custom">Custom View 1</option>
-                <option value="front">Front</option>
-                <option value="top">Top</option>
-                <option value="left">Left</option>
-                <option value="right">Right</option>
-                <option value="back">Back</option>
-              </select>
-              <button type="button" id="chi-3d-grid-btn" class="tl-btn icon active" title="Toggle 3D Floor Grid"><i class="ph ph-grid-four"></i></button>
               <span class="tl-sep"></span>
               <div class="chi-3d-tb-group" id="chi-3d-shade-modes" title="Viewport Shading">
                 <button type="button" class="tl-btn icon" data-3dshade="wireframe" title="Wireframe"><i class="ph ph-globe"></i></button>
@@ -1543,8 +1527,6 @@
                 <button type="button" class="tl-btn icon active" data-3dshade="material" title="Material Preview"><i class="ph ph-circle-half"></i></button>
                 <button type="button" class="tl-btn icon" data-3dshade="rendered" title="Rendered (Scene Lights)"><i class="ph ph-sun"></i></button>
               </div>
-              <div style="flex:1;"></div>
-              <button type="button" id="chi-3d-add-btn" class="tl-btn chi-3d-add-btn" title="Add 3D Object, Camera, or Light"><i class="ph ph-plus"></i><span>3D</span></button>
               <button type="button" id="chi-3d-exit-btn" class="tl-btn icon" title="Exit 3D View (keeps 3D layers)"><i class="ph ph-sign-out"></i></button>
             </div>
             <div class="tl-monitor-viewport" id="tl-monitor-viewport">
@@ -1589,6 +1571,16 @@
                 </select>
               </div>
               <div class="tl-monitor-bar-group">
+                <select id="chi-3d-view" class="tl-select" style="display:none; height:24px; max-width:108px;" title="3D Viewport Camera View">
+                  <option value="active" selected>Active Camera</option>
+                  <option value="custom">Custom View 1</option>
+                  <option value="front">Front</option>
+                  <option value="top">Top</option>
+                  <option value="left">Left</option>
+                  <option value="right">Right</option>
+                  <option value="back">Back</option>
+                </select>
+                <button type="button" id="chi-3d-grid-btn" class="tl-btn icon active" style="display:none; width:24px; height:24px;" title="Toggle 3D Floor Grid"><i class="ph ph-grid-four"></i></button>
                 <button type="button" id="chi-btn-3d-mode" class="tl-btn chi-3d-mode-toggle" title="Switch 2D / Advanced 3D Mode"><i class="ph ph-cube"></i><span>3D</span></button>
                 <span id="chi-render-ms" class="chi-render-ms" title="Live Frame Render Time (ms)"><i class="ph ph-timer"></i><span>0.0 ms</span></span>
                 <span id="tl-monitor-zoom-readout" style="font-size:10px; color:var(--tl-text); font-variant-numeric:tabular-nums;">Fit · 960x540</span>
@@ -8802,10 +8794,17 @@
                 }
               }
               if (!this._aeStepInFlight) {
+                const nowDue = performance.now();
+                if (this._aeStepNextDuePerf && nowDue < this._aeStepNextDuePerf) {
+                  // Lock caching playback strictly to realtime — never speed ahead beyond 1.0x!
+                  this.rafId = requestAnimationFrame(tick);
+                  return;
+                }
                 this._aeStepInFlight = true;
                 const myGen = this._aeStepGen || 0;
                 const stepFrameIdx = curFrame;
                 const stepTime = stepFrameIdx / fps;
+                const stepStartPerf = this._aeStepNextDuePerf || nowDue;
                 eng.seekAllVideosToTime(stepTime).then(async () => {
                   if (!this.isPlaying || myGen !== (this._aeStepGen || 0)) {
                     this._aeStepInFlight = false;
@@ -8822,10 +8821,14 @@
                   let nextT = (stepFrameIdx + 1) / fps;
                   if (nextT >= hi - 0.0005) nextT = lo;
                   this.playhead = clamp(nextT, lo, Math.max(lo, hi));
-                  this.lastTickTs = performance.now();
+                  const donePerf = performance.now();
+                  this.lastTickTs = donePerf;
+                  // Pace strictly >= frameBudget per frame so fast caching NEVER looks sped up!
+                  this._aeStepNextDuePerf = Math.max(donePerf, stepStartPerf + frameBudget);
                   // Stay in contiguous caching pass until we reach an already-cached green frame or effects turn fast!
                   if (ms < frameBudget * 0.45 && !eng.isDefinitelyHeavyAt?.(this.playhead)) {
                     this._aeCachingPass = false;
+                    this._aeStepNextDuePerf = 0;
                     this.startWebAudioPlayback(this.playhead, this.shuttleSpeed);
                     this.syncMediaElementsForTime(this.playhead, true, true);
                   }
@@ -8842,6 +8845,7 @@
             let resumedFromCachePass = false;
             if (this._aeCachingPass) {
               this._aeCachingPass = false;
+              this._aeStepNextDuePerf = 0;
               resumedFromCachePass = true;
               this.startWebAudioPlayback(this.playhead, this.shuttleSpeed);
             }
@@ -9541,7 +9545,7 @@
       let rowProp = primaryItem.prop;
       if ((rowProp === 'x' || rowProp === 'y' || rowProp === 'z') && !clip.separatePosition) {
         rowProp = 'pos';
-      } else if ((rowProp === 'rotX' || rowProp === 'rotY' || rowProp === 'rotation') && !clip.separateRotation && isClip3D(clip)) {
+      } else if ((rowProp === 'rotX' || rowProp === 'rotY' || rowProp === 'rotation') && !clip.separateRotation && Boolean(clip.is3D || clip.kind === 'model3d' || clip.kind === 'camera' || clip.kind === 'light')) {
         rowProp = 'rot3d';
       }
 
@@ -12462,6 +12466,12 @@
           items.push({ sep: true });
           if (targetClip.kind === 'precomp' && targetClip.preCompId && typeof this.switchActiveComp === 'function') {
             items.push({ label: 'Open Pre-Comp', action: () => this.switchActiveComp(targetClip.preCompId) });
+            if (typeof this.preRenderCompClip === 'function') {
+              items.push({ label: 'Pre-Render...', action: () => this.preRenderCompClip(targetClip) });
+            }
+          }
+          if (targetClip.kind === 'camera' && typeof this.openCameraSettingsModal === 'function') {
+            items.push({ label: 'Camera Settings...', action: () => this.openCameraSettingsModal(targetClip) });
           }
           if (typeof this.preComposeSelected === 'function') {
             items.push({ label: 'Pre-Compose...', hint: 'Ctrl+Shift+C', action: () => { ensureTargetSelected(); this.preComposeSelected(); } });
