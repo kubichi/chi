@@ -1,0 +1,9 @@
+﻿node_modules/
+*.log
+chi-log.txt
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+dist/
+release/

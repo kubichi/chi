@@ -1,0 +1,971 @@
+/* ==========================================================================
+   Grainrad Paint Studio
+   Matches Grainrad terminal design tokens (--term-*), sharp 0px corners,
+   and IBM Plex Mono / JetBrains Mono typography.
+   ========================================================================== */
+
+.ps-sidebar-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.ps-sidebar-btn {
+  flex: 1;
+  background: transparent;
+  border: 1px solid var(--term-border, #222222);
+  border-radius: 0;
+  color: var(--term-text-dim, #555555);
+  font-family: 'IBM Plex Mono', 'JetBrains Mono', monospace;
+  font-size: 12px;
+  line-height: 1rem;
+  padding: 6px 8px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.ps-sidebar-btn:hover {
+  color: var(--term-text-bright, #cccccc);
+  border-color: var(--term-text-dim, #555555);
+  background: var(--term-bg, #0a0a0a);
+}
+
+/* Modal Overlay (New Canvas) */
+.ps-modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.72);
+  z-index: 9999999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: 'IBM Plex Mono', 'JetBrains Mono', monospace;
+}
+
+.ps-modal-card {
+  width: 840px;
+  max-width: 95vw;
+  max-height: 86vh;
+  background: var(--term-panel, #0f0f0f);
+  border: 1px solid var(--term-border, #222222);
+  border-radius: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--term-text, #888888);
+  font-family: 'IBM Plex Mono', 'JetBrains Mono', monospace;
+}
+
+.ps-modal-header {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--term-border, #222222);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--term-panel, #0f0f0f);
+}
+
+.ps-modal-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--term-text-bright, #cccccc);
+}
+
+.ps-modal-close-btn {
+  background: transparent;
+  border: none;
+  color: var(--term-text-dim, #555555);
+  cursor: pointer;
+  padding: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: color 0.15s ease;
+}
+
+.ps-modal-close-btn:hover {
+  color: var(--term-text-bright, #cccccc);
+}
+
+.ps-modal-body {
+  display: flex;
+  flex: 1;
+  overflow: hidden;
+}
+
+.ps-modal-left {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--term-border, #222222);
+  overflow: hidden;
+}
+
+.ps-tabs-bar {
+  display: flex;
+  border-bottom: 1px solid var(--term-border, #222222);
+  background: var(--term-bg, #0a0a0a);
+}
+
+.ps-tab-btn {
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid transparent;
+  border-radius: 0;
+  color: var(--term-text-dim, #555555);
+  font-size: 11px;
+  font-family: inherit;
+  padding: 10px 16px;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.ps-tab-btn:hover {
+  color: var(--term-text, #888888);
+}
+
+.ps-tab-btn.active {
+  color: var(--term-text-bright, #cccccc);
+  border-bottom-color: var(--term-text-bright, #cccccc);
+  background: var(--term-panel, #0f0f0f);
+}
+
+.ps-templates-grid {
+  flex: 1;
+  padding: 14px;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(165px, 1fr));
+  gap: 10px;
+  background: var(--term-bg, #0a0a0a);
+}
+
+.ps-template-card {
+  border: 1px solid var(--term-border, #222222);
+  border-radius: 0;
+  background: var(--term-panel, #0f0f0f);
+  padding: 12px 10px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.ps-template-card:hover {
+  border-color: var(--term-text-dim, #555555);
+}
+
+.ps-template-card.active {
+  border-color: var(--term-text-bright, #cccccc);
+  background: #141414;
+}
+
+.ps-template-ratio-box {
+  background: var(--term-bg, #0a0a0a);
+  border: 1px solid var(--term-border, #222222);
+  margin-bottom: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  color: var(--term-text-dim, #555555);
+}
+
+.ps-template-name {
+  font-size: 11px;
+  color: var(--term-text-bright, #cccccc);
+  margin-bottom: 4px;
+}
+
+.ps-template-dims {
+  font-size: 10px;
+  color: var(--term-text, #888888);
+  margin-bottom: 2px;
+}
+
+.ps-template-desc {
+  font-size: 10px;
+  color: var(--term-text-dim, #555555);
+}
+
+.ps-modal-right {
+  width: 270px;
+  padding: 16px;
+  background: var(--term-panel, #0f0f0f);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+}
+
+.ps-sidebar-title {
+  font-size: 11px;
+  color: var(--term-text, #888888);
+}
+
+.ps-form-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ps-form-label {
+  font-size: 11px;
+  color: var(--term-text-dim, #555555);
+}
+
+.ps-input-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.ps-input-text {
+  flex: 1;
+  min-width: 0;
+  background: var(--term-bg, #0a0a0a);
+  border: 1px solid var(--term-border, #222222);
+  border-radius: 0;
+  color: var(--term-text-bright, #cccccc);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.25rem;
+  padding: 5px 8px;
+  outline: none !important;
+  box-shadow: none !important;
+  transition: border-color 0.15s ease;
+}
+
+.ps-input-text:focus {
+  border-color: var(--term-text-dim, #555555) !important;
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+.ps-orientation-btn {
+  flex: 1;
+  background: var(--term-bg, #0a0a0a);
+  border: 1px solid var(--term-border, #222222);
+  border-radius: 0;
+  color: var(--term-text-dim, #555555);
+  padding: 6px 8px;
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+
+.ps-orientation-btn:hover {
+  color: var(--term-text, #888888);
+  border-color: var(--term-text-dim, #555555);
+}
+
+.ps-orientation-btn.active {
+  color: var(--term-text-bright, #cccccc);
+  border-color: var(--term-text-bright, #cccccc);
+  background: #141414;
+}
+
+.ps-bg-selector {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.ps-bg-choice {
+  border: 1px solid var(--term-border, #222222);
+  border-radius: 0;
+  padding: 6px 4px;
+  background: var(--term-bg, #0a0a0a);
+  color: var(--term-text-dim, #555555);
+  font-size: 10px;
+  font-family: inherit;
+  text-align: center;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+
+.ps-bg-choice:hover {
+  border-color: var(--term-text-dim, #555555);
+  color: var(--term-text, #888888);
+}
+
+.ps-bg-choice.active {
+  border-color: var(--term-text-bright, #cccccc);
+  color: var(--term-text-bright, #cccccc);
+  background: #141414;
+}
+
+.ps-modal-footer {
+  padding: 12px 16px;
+  border-top: 1px solid var(--term-border, #222222);
+  background: var(--term-panel, #0f0f0f);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.ps-btn-secondary {
+  background: transparent;
+  border: 1px solid var(--term-border, #222222);
+  border-radius: 0;
+  color: var(--term-text, #888888);
+  padding: 5px 12px;
+  font-size: 11px;
+  line-height: 1rem;
+  font-family: 'IBM Plex Mono', 'JetBrains Mono', monospace;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.ps-btn-secondary:hover {
+  color: var(--term-text-bright, #cccccc);
+  border-color: var(--term-text-dim, #555555);
+  background: var(--term-bg, #0a0a0a);
+}
+
+.ps-btn-primary {
+  background: var(--term-text-bright, #cccccc);
+  border: 1px solid var(--term-text-bright, #cccccc);
+  border-radius: 0;
+  color: var(--term-bg, #0a0a0a);
+  padding: 5px 14px;
+  font-size: 11px;
+  line-height: 1rem;
+  font-weight: 500;
+  font-family: 'IBM Plex Mono', 'JetBrains Mono', monospace;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.ps-btn-primary:hover {
+  background: var(--term-accent, #ffffff);
+  border-color: var(--term-accent, #ffffff);
+}
+
+/* ==========================================================================
+   Paint Studio Workspace
+   ========================================================================== */
+#ps-workspace {
+  position: fixed;
+  inset: 0;
+  top: 34px;
+  background: var(--term-bg, #0a0a0a);
+  z-index: 99999;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  user-select: none;
+  font-family: 'IBM Plex Mono', 'JetBrains Mono', monospace;
+}
+
+/* 1. Top Workspace Bar */
+.ps-topbar {
+  height: 40px;
+  background: var(--term-panel, #0f0f0f);
+  border-bottom: 1px solid var(--term-border, #222222);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  flex-shrink: 0;
+  gap: 12px;
+}
+
+.ps-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.ps-doc-badge {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--term-text-bright, #cccccc);
+}
+
+.ps-doc-badge-pill {
+  font-size: 10px;
+  background: var(--term-bg, #0a0a0a);
+  border: 1px solid var(--term-border, #222222);
+  border-radius: 0;
+  color: var(--term-text-dim, #555555);
+  padding: 2px 6px;
+}
+
+/* View Mode Segmented Controls */
+.ps-view-segmented {
+  display: flex;
+  background: var(--term-bg, #0a0a0a);
+  border: 1px solid var(--term-border, #222222);
+  border-radius: 0;
+}
+
+.ps-view-btn {
+  background: transparent;
+  border: none;
+  border-right: 1px solid var(--term-border, #222222);
+  border-radius: 0;
+  color: var(--term-text-dim, #555555);
+  font-size: 11px;
+  font-family: inherit;
+  padding: 5px 10px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.ps-view-btn:last-child {
+  border-right: none;
+}
+
+.ps-view-btn:hover {
+  color: var(--term-text, #888888);
+}
+
+.ps-view-btn.active {
+  background: #1a1a1a;
+  color: var(--term-text-bright, #cccccc);
+}
+
+.ps-topbar-center {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ps-icon-btn {
+  background: transparent;
+  border: 1px solid var(--term-border, #222222);
+  border-radius: 0;
+  color: var(--term-text-dim, #555555);
+  min-width: 28px;
+  height: 28px;
+  padding: 0 6px;
+  font-size: 11px;
+  font-family: inherit;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.ps-icon-btn:hover {
+  color: var(--term-text-bright, #cccccc);
+  border-color: var(--term-text-dim, #555555);
+  background: var(--term-bg, #0a0a0a);
+}
+
+.ps-icon-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+  pointer-events: none;
+}
+
+.ps-zoom-pill {
+  display: flex;
+  align-items: center;
+  background: var(--term-bg, #0a0a0a);
+  border: 1px solid var(--term-border, #222222);
+  border-radius: 0;
+  height: 28px;
+  font-size: 11px;
+  color: var(--term-text, #888888);
+}
+
+.ps-zoom-step {
+  background: transparent;
+  border: none;
+  color: var(--term-text-dim, #555555);
+  width: 24px;
+  height: 100%;
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: color 0.15s ease;
+}
+
+.ps-zoom-step:hover {
+  color: var(--term-text-bright, #cccccc);
+}
+
+.ps-zoom-val {
+  min-width: 48px;
+  text-align: center;
+  color: var(--term-text, #888888);
+  cursor: pointer;
+  border-left: 1px solid var(--term-border, #222222);
+  border-right: 1px solid var(--term-border, #222222);
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 6px;
+}
+
+.ps-zoom-val:hover {
+  color: var(--term-text-bright, #cccccc);
+}
+
+.ps-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 2. Secondary Contextual Options Bar */
+.ps-options-bar {
+  height: 36px;
+  background: var(--term-bg, #0a0a0a);
+  border-bottom: 1px solid var(--term-border, #222222);
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  gap: 16px;
+  font-size: 11px;
+  color: var(--term-text, #888888);
+  flex-shrink: 0;
+  overflow-x: auto;
+}
+
+.ps-option-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ps-option-label {
+  font-size: 11px;
+  color: var(--term-text-dim, #555555);
+  white-space: nowrap;
+}
+
+.ps-slider {
+  width: 96px;
+  height: 2px;
+  background: var(--term-border, #222222);
+  outline: none;
+  -webkit-appearance: none;
+  appearance: none;
+  cursor: pointer;
+  border-radius: 0;
+}
+
+.ps-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 0;
+  background: var(--term-text-bright, #cccccc);
+  cursor: pointer;
+}
+
+.ps-slider::-webkit-slider-thumb:hover {
+  background: var(--term-accent, #ffffff);
+}
+
+.ps-option-val {
+  font-size: 11px;
+  color: var(--term-text, #888888);
+  min-width: 34px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ps-select {
+  background: var(--term-panel, #0f0f0f);
+  border: 1px solid var(--term-border, #222222);
+  border-radius: 0;
+  color: var(--term-text-bright, #cccccc);
+  font-size: 11px;
+  line-height: 1rem;
+  font-family: inherit;
+  padding: 4px 28px 4px 8px;
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+.ps-select:focus {
+  border-color: var(--term-text-dim, #555555) !important;
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+/* 3. Main Studio Body */
+.ps-studio-body {
+  flex: 1;
+  display: flex;
+  overflow: hidden;
+  position: relative;
+}
+
+/* Left Tools Bar */
+.ps-tools-bar {
+  width: 44px;
+  background: var(--term-panel, #0f0f0f);
+  border-right: 1px solid var(--term-border, #222222);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 8px 0;
+  gap: 4px;
+  flex-shrink: 0;
+  z-index: 10;
+}
+
+.ps-tool-btn {
+  width: 32px;
+  height: 32px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 0;
+  color: var(--term-text-dim, #555555);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.ps-tool-btn:hover {
+  background: var(--term-bg, #0a0a0a);
+  color: var(--term-text, #888888);
+  border-color: var(--term-border, #222222);
+}
+
+.ps-tool-btn.active {
+  background: #1a1a1a;
+  color: var(--term-text-bright, #cccccc);
+  border-color: var(--term-text-dim, #555555);
+}
+
+.ps-tool-sep {
+  width: 24px;
+  height: 1px;
+  background: var(--term-border, #222222);
+  margin: 4px 0;
+}
+
+/* 4. Canvas Viewport */
+.ps-viewport {
+  flex: 1;
+  background: #070707;
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  cursor: crosshair;
+}
+
+.ps-drawing-pane {
+  flex: 1;
+  height: 100%;
+  position: relative;
+  overflow: hidden;
+}
+
+.ps-split-pane-right {
+  display: none;
+  width: 50%;
+  height: 100%;
+  border-left: 1px solid var(--term-border, #222222);
+  background: var(--term-bg, #0a0a0a);
+  flex-direction: column;
+  position: relative;
+  z-index: 5;
+}
+
+.ps-split-bar-header {
+  height: 32px;
+  background: var(--term-panel, #0f0f0f);
+  border-bottom: 1px solid var(--term-border, #222222);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  font-size: 11px;
+  color: var(--term-text-dim, #555555);
+}
+
+.ps-split-render-area {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #070707;
+  overflow: hidden;
+}
+
+.ps-viewport.panning {
+  cursor: grab;
+}
+
+.ps-viewport.panning-active {
+  cursor: grabbing;
+}
+
+/* Artboard Container */
+.ps-artboard-container {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  box-shadow: 0 0 0 1px var(--term-border, #222222);
+}
+
+/* Ensure reparented WebGPU canvas fits cleanly in Live and Split modes */
+#ps-artboard > canvas.canvas-pixelated {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+#ps-split-render-area > canvas.canvas-pixelated {
+  max-width: calc(100% - 32px) !important;
+  max-height: calc(100% - 32px) !important;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  box-shadow: 0 0 0 1px var(--term-border, #222222);
+}
+
+/* Checkerboard for transparent backgrounds */
+.ps-checkerboard {
+  background-color: #111111;
+  background-image: linear-gradient(45deg, #181818 25%, transparent 25%),
+                    linear-gradient(-45deg, #181818 25%, transparent 25%),
+                    linear-gradient(45deg, transparent 75%, #181818 75%),
+                    linear-gradient(-45deg, transparent 75%, #181818 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0px;
+}
+
+#ps-doc-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: auto;
+}
+
+#ps-doc-canvas.pixel-render {
+  image-rendering: pixelated;
+}
+
+#ps-overlay-canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* 5. Bottom Color Palette Bar */
+.ps-color-bar {
+  height: 44px;
+  background: var(--term-panel, #0f0f0f);
+  border-top: 1px solid var(--term-border, #222222);
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  gap: 14px;
+  flex-shrink: 0;
+  z-index: 10;
+}
+
+.ps-swatch-box {
+  position: relative;
+  width: 36px;
+  height: 30px;
+}
+
+.ps-swatch-pri {
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--term-text-dim, #555555);
+  border-radius: 0;
+  cursor: pointer;
+  z-index: 2;
+}
+
+.ps-swatch-sec {
+  position: absolute;
+  bottom: 1px;
+  right: 1px;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--term-border, #222222);
+  border-radius: 0;
+  cursor: pointer;
+  z-index: 1;
+}
+
+.ps-swatch-swap {
+  position: absolute;
+  top: 0;
+  right: 0;
+  color: var(--term-text-dim, #555555);
+  cursor: pointer;
+  padding: 1px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+}
+
+.ps-swatch-swap:hover {
+  color: var(--term-text-bright, #cccccc);
+}
+
+.ps-hex-input {
+  width: 76px;
+  background: var(--term-bg, #0a0a0a);
+  border: 1px solid var(--term-border, #222222);
+  border-radius: 0;
+  color: var(--term-text-bright, #cccccc);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1rem;
+  padding: 4px 6px;
+  outline: none !important;
+  box-shadow: none !important;
+  text-transform: uppercase;
+}
+
+.ps-hex-input:focus {
+  border-color: var(--term-text-dim, #555555) !important;
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+.ps-palette-swatches {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ps-palette-item {
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--term-border, #222222);
+  border-radius: 0;
+  cursor: pointer;
+  transition: border-color 0.1s ease;
+}
+
+.ps-palette-item:hover {
+  border-color: var(--term-text-bright, #cccccc);
+}
+
+.ps-recent-swatches {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-left: 1px solid var(--term-border, #222222);
+  padding-left: 12px;
+}
+
+.ps-hidden-color-input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+  width: 0;
+  height: 0;
+}
+
+/* ==========================================================================
+   Mesh Gradient Tool & Texture Playground Extensions
+   ========================================================================== */
+
+.ps-mesh-color-btn {
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--term-text-dim, #555555);
+  border-radius: 0;
+  padding: 0;
+  cursor: pointer;
+  background: #ffffff;
+  flex-shrink: 0;
+}
+
+.ps-toggle-chip {
+  background: var(--term-panel, #0f0f0f);
+  border: 1px solid var(--term-border, #222222);
+  border-radius: 0;
+  color: var(--term-text-dim, #555555);
+  font-family: inherit;
+  font-size: 10px;
+  line-height: 1rem;
+  padding: 3px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.ps-toggle-chip:hover {
+  color: var(--term-text, #888888);
+  border-color: var(--term-text-dim, #555555);
+}
+
+.ps-toggle-chip.active {
+  color: var(--term-text-bright, #cccccc);
+  border-color: var(--term-text-bright, #cccccc);
+  background: #181818;
+}
+
+.ps-opt-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--term-border, #222222);
+  flex-shrink: 0;
+}
+
+.ps-template-thumb {
+  width: 100%;
+  height: 68px;
+  border: 1px solid var(--term-border, #222222);
+  margin-bottom: 8px;
+  display: block;
+  object-fit: cover;
+  background: #0a0a0a;
+}
+
+/* Gradient Enhancements & Disabled Tool States */
+.ps-mesh-quick-sw {
+  cursor: pointer;
+  padding: 0;
+  border-radius: 0;
+  transition: transform 0.1s ease, border-color 0.1s ease;
+}
+
+.ps-mesh-quick-sw:hover {
+  transform: scale(1.2);
+  border-color: #ffffff !important;
+  z-index: 2;
+}
+
+.ps-tool-btn:disabled {
+  opacity: 0.25;
+  cursor: default;
+  pointer-events: none;
+}
