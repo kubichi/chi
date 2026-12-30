@@ -29,15 +29,14 @@
       const saved = JSON.parse(localStorage.getItem(GFX_STORAGE_KEY) || '{}');
       const cfg = Object.assign({}, DEFAULT_GRAPHICS, saved);
       let dirty = false;
-      // One-time upgrade from legacy 2 GB default to new 8 GB default unless user customized RAM
-      if (!saved._ramDefaultV2 && (!saved.ramCacheMb || saved.ramCacheMb === 2048)) {
-        cfg.ramCacheMb = 8192;
+      // Only migrate legacy explicit 2 GB / temporary 50 GB defaults; fresh installs get auto-tuned from real specs!
+      if (saved._ramDefaultV2 === undefined && saved.ramCacheMb === 2048) {
+        cfg.ramCacheMb = 0; // 0 = auto-size from detected totalRamGb on connect
         cfg._ramDefaultV2 = true;
         dirty = true;
       }
-      // Respect user-selected disk cache size; reset only the temporary v2 50 GB default back to 8 GB
       if (!saved._diskDefaultV3 && saved._diskDefaultV2 && saved.diskCacheMb === 51200) {
-        cfg.diskCacheMb = 8192;
+        cfg.diskCacheMb = 0; // 0 = auto-size from detected freeDiskGb on connect
         cfg._diskDefaultV3 = true;
         dirty = true;
       } else if (!saved._diskDefaultV3) {
@@ -48,11 +47,115 @@
         cfg.hwCacheCodec = false;
         dirty = true;
       }
+      if (saved._specAutoTuned === undefined && Object.keys(saved).filter((k) => !k.startsWith('_')).length === 0) {
+        cfg.ramCacheMb = 0;
+        cfg.diskCacheMb = 0;
+      }
       if (dirty) saveGraphicsConfig(cfg);
       return cfg;
     } catch {
-      return Object.assign({}, DEFAULT_GRAPHICS);
+      return Object.assign({}, DEFAULT_GRAPHICS, { ramCacheMb: 0, diskCacheMb: 0 });
     }
+  }
+
+  function computeSpecProfile(sys, gpuReport, glRendererName) {
+    const rawRamGb = Number(sys?.totalRamGb || Math.max(4, Math.round(navigator.deviceMemory || 8)));
+    const totalRamGb = Math.max(2, rawRamGb);
+    const freeRamGb = sys?.freeRamMb ? (sys.freeRamMb / 1024) : (totalRamGb * 0.5);
+    const cpuCores = Math.max(1, Number(sys?.cpuCores || navigator.hardwareConcurrency || 4));
+    const freeDiskGb = Number(sys?.freeDiskGb || 0);
+    const platform = String(sys?.platform || (navigator.platform?.toLowerCase().includes('mac') ? 'darwin' : 'win32'));
+
+    const gName = String(gpuReport?.name || sys?.gpuName || glRendererName || 'Hardware GPU').trim();
+    const gDevType = String(gpuReport?.deviceType || '').toLowerCase();
+    const gVendorRaw = String(gpuReport?.vendor || sys?.gpuVendor || gName).toLowerCase();
+
+    let gpuVendor = 'other';
+    if (gVendorRaw.includes('nvidia') || /geforce|rtx|gtx|quadro/i.test(gName) || gpuReport?.cudaSupported) gpuVendor = 'nvidia';
+    else if (gVendorRaw.includes('apple') || /apple\s*m\d/i.test(gName) || gpuReport?.metalSupported) gpuVendor = 'apple';
+    else if (gVendorRaw.includes('amd') || /radeon|\brx\s*\d/i.test(gName)) gpuVendor = 'amd';
+    else if (gVendorRaw.includes('intel') || /intel|uhd|iris|arc/i.test(gName)) gpuVendor = 'intel';
+    else if (/swiftshader|llvmpipe|software|basic render|warp/i.test(gName)) gpuVendor = 'software';
+
+    let gpuTier = 'integrated';
+    if (gDevType === 'cpu' || gDevType === 'virtualgpu' || gpuVendor === 'software' || sys?.gpuTier === 'software') {
+      gpuTier = 'software';
+    } else if (gDevType === 'discretegpu' || sys?.gpuTier === 'discrete' || gpuVendor === 'nvidia' || gpuVendor === 'apple' || /\brx\s*\d|radeon\s+pro|arc\s+[ab]\d|rtx|gtx|quadro/i.test(gName)) {
+      gpuTier = 'discrete';
+    } else if (gDevType === 'integratedgpu' || sys?.gpuTier === 'integrated' || gpuVendor === 'intel') {
+      gpuTier = 'integrated';
+    }
+
+    const osReserveGb = totalRamGb <= 6 ? 1.5 : (totalRamGb <= 8 ? 2.5 : (totalRamGb <= 12 ? 3 : 2));
+    const maxRamMb = Math.max(1024, Math.floor((totalRamGb - osReserveGb) * 1024));
+    const idealRamMb = totalRamGb <= 4
+      ? 1024
+      : totalRamGb <= 6
+        ? 1536
+        : totalRamGb <= 8
+          ? 3072
+          : totalRamGb <= 16
+            ? 8192
+            : Math.min(24576, Math.floor((totalRamGb * 0.5) * 1024 / 512) * 512);
+    const recRamCacheMb = Math.max(512, Math.min(maxRamMb, idealRamMb));
+
+    const recDiskCacheMb = freeDiskGb > 0
+      ? Math.max(1024, Math.min(8192, Math.floor(freeDiskGb * 0.4) * 1024))
+      : 8192;
+
+    let maxHotVideoDecoders = 8;
+    if (gpuTier === 'software' || totalRamGb <= 8 || cpuCores <= 4) maxHotVideoDecoders = 4;
+    else if (gpuTier === 'integrated' || totalRamGb <= 12) maxHotVideoDecoders = 6;
+    else if (totalRamGb >= 32 && cpuCores >= 8) maxHotVideoDecoders = 12;
+
+    let hotRingMb = 192;
+    if (gpuTier === 'software' || totalRamGb <= 4) hotRingMb = 64;
+    else if (gpuTier === 'integrated' || totalRamGb <= 8) hotRingMb = 112;
+    else if (totalRamGb >= 32 && gpuTier === 'discrete') hotRingMb = 320;
+    else if (totalRamGb >= 16 && gpuTier === 'discrete') hotRingMb = 256;
+    if (freeRamGb > 0 && freeRamGb < 1.5) hotRingMb = Math.min(hotRingMb, 96);
+
+    const workerBudgetMb = totalRamGb <= 8 ? 64 : (totalRamGb >= 32 ? 192 : 128);
+    const workerMaxCount = totalRamGb <= 8 ? 6 : (totalRamGb >= 32 ? 16 : 12);
+
+    const msaaSamples = gpuTier === 'discrete' ? 4 : (gpuTier === 'integrated' ? 2 : 0);
+    const motionBlurSamples = gpuTier === 'discrete' ? 8 : 4;
+    const colorPrecision = gpuTier === 'discrete' ? 'float16' : 'uint8';
+    const gpuShaderFx = gpuTier !== 'software';
+    const hwDecodeMode = gpuTier === 'software' ? 'cpu' : 'auto';
+    const gpuAccelMode = gpuTier === 'software' ? 'software' : 'auto';
+
+    let autoApiLabel = 'DX12';
+    if (platform === 'darwin') autoApiLabel = 'Metal';
+    else if (platform === 'linux') autoApiLabel = 'Vulkan';
+    else if (gpuVendor === 'nvidia') autoApiLabel = 'CUDA / DX12';
+    else if (gpuTier === 'software') autoApiLabel = 'Auto';
+
+    return {
+      totalRamGb,
+      freeRamGb,
+      cpuCores,
+      freeDiskGb,
+      platform,
+      gpuName: gName,
+      gpuVendor,
+      gpuTier,
+      maxRamMb,
+      recRamCacheMb,
+      recDiskCacheMb,
+      maxHotVideoDecoders,
+      hotRingMb,
+      workerBudgetMb,
+      workerMaxCount,
+      msaaSamples,
+      motionBlurSamples,
+      colorPrecision,
+      gpuShaderFx,
+      hwDecodeMode,
+      gpuAccelMode,
+      autoApiLabel,
+      shortSpecLabel: `${totalRamGb}GB · ${cpuCores}T`,
+    };
   }
 
   function saveGraphicsConfig(cfg) {
@@ -889,6 +992,11 @@
       health: null,
       totalRamMb: 0,
       totalRamGb: 0,
+      freeRamMb: 0,
+      cpuCores: Math.max(1, navigator.hardwareConcurrency || 4),
+      freeDiskGb: 0,
+      sysInfo: null,
+      specProfile: computeSpecProfile(null, null, glAccel.rendererName),
       // Hot GPU-ready ImageBitmap ring buffer (zero-copy GPU blit in ~0.06ms, zero CPU stall!)
       hotBitmaps: new Map(), // hashHex -> ImageBitmap
       hotOrder: [],
@@ -946,13 +1054,74 @@
     // A) Connect to Native Rust chi-engine.exe & Push Config (auto-retries until ready!)
     // ------------------------------------------------------------------------
     let _engineRetryTimer = null;
+    function applyDetectedSpecLimits(forceReset = false) {
+      const prof = computeSpecProfile(eng.sysInfo, eng.health?.gpu, glAccel.rendererName);
+      eng.specProfile = prof;
+      const cfg = tl.chiGraphics;
+      let changed = false;
+      if (forceReset || !cfg._specAutoTuned) {
+        cfg.gpuAccelMode = prof.gpuAccelMode;
+        cfg.hwDecodeMode = prof.hwDecodeMode;
+        cfg.gpuShaderFx = prof.gpuShaderFx;
+        cfg.colorPrecision = prof.colorPrecision;
+        cfg.msaaSamples = prof.msaaSamples;
+        cfg.motionBlurSamples = prof.motionBlurSamples;
+        cfg.ramCacheMb = prof.recRamCacheMb;
+        cfg.diskCacheMb = prof.recDiskCacheMb;
+        cfg.maxHotVideoDecoders = prof.maxHotVideoDecoders;
+        cfg._specAutoTuned = true;
+        cfg._ramDefaultV2 = true;
+        cfg._diskDefaultV3 = true;
+        changed = true;
+      } else {
+        // Respect user preferences, only auto-sizing unset (0) or clamping over-budget values to THIS PC!
+        if (!cfg.ramCacheMb || cfg.ramCacheMb < 512) {
+          cfg.ramCacheMb = prof.recRamCacheMb;
+          changed = true;
+        } else if (cfg.ramCacheMb > prof.maxRamMb) {
+          cfg.ramCacheMb = prof.maxRamMb;
+          changed = true;
+        }
+        if (!cfg.diskCacheMb || cfg.diskCacheMb < 512) {
+          cfg.diskCacheMb = prof.recDiskCacheMb;
+          changed = true;
+        }
+        // Keep decoder cap respecting the machine this session is running on
+        if (!cfg.maxHotVideoDecoders || cfg.maxHotVideoDecoders > prof.maxHotVideoDecoders) {
+          cfg.maxHotVideoDecoders = prof.maxHotVideoDecoders;
+          changed = true;
+        }
+      }
+      if (eng.cacheWorker) {
+        try {
+          eng.cacheWorker.postMessage({
+            op: 'limits',
+            maxBytes: prof.workerBudgetMb * 1024 * 1024,
+            maxCount: prof.workerMaxCount,
+          });
+        } catch {}
+      }
+      if (changed) saveGraphicsConfig(cfg);
+      return prof;
+    }
+    eng.applyDetectedSpecLimits = applyDetectedSpecLimits;
+    eng.computeSpecProfile = computeSpecProfile;
+
     async function connectRustEngine() {
       if (eng.connected && eng.url) return true;
       try {
-        const sys = await fetch('/api/system').then((r) => r.json());
-        if (sys && sys.totalRamGb) {
-          eng.totalRamMb = sys.totalRamMb || sys.totalRamGb * 1024;
-          eng.totalRamGb = sys.totalRamGb;
+        const qDir = tl.chiGraphics?.cacheDir ? `?cacheDir=${encodeURIComponent(tl.chiGraphics.cacheDir)}` : '';
+        const sys = await fetch(`/api/system${qDir}`).then((r) => r.json());
+        if (sys) {
+          eng.sysInfo = sys;
+          if (sys.totalRamGb) {
+            eng.totalRamMb = sys.totalRamMb || sys.totalRamGb * 1024;
+            eng.totalRamGb = sys.totalRamGb;
+          }
+          if (sys.freeRamMb) eng.freeRamMb = sys.freeRamMb;
+          if (sys.cpuCores) eng.cpuCores = sys.cpuCores;
+          if (sys.freeDiskGb !== undefined) eng.freeDiskGb = sys.freeDiskGb;
+          applyDetectedSpecLimits(false);
         }
         if (sys && sys.engineUrl) {
           eng.url = sys.engineUrl;
@@ -961,6 +1130,7 @@
             eng.connected = true;
             eng.health = h;
             if (_engineRetryTimer) { clearTimeout(_engineRetryTimer); _engineRetryTimer = null; }
+            applyDetectedSpecLimits(false);
             await syncEngineConfig();
             refreshRulerCacheTiers();
             return true;
@@ -1070,8 +1240,8 @@
         let offCv = null, offCtx = null;
         let putQ = [], inFlightPut = 0;
         let putQBytes = 0;
-        const MAX_PUT_Q_BYTES = 128 * 1024 * 1024;
-        const MAX_PUT_Q_COUNT = 12;
+        let MAX_PUT_Q_BYTES = ${Math.max(64, eng.specProfile?.workerBudgetMb || 128)} * 1024 * 1024;
+        let MAX_PUT_Q_COUNT = ${Math.max(6, eng.specProfile?.workerMaxCount || 12)};
         function drain() {
           while (inFlightPut < 3 && putQ.length > 0) {
             const job = putQ.shift();
@@ -1097,6 +1267,11 @@
         self.onmessage = async (ev) => {
           const msg = ev.data;
           if (!msg) return;
+          if (msg.op === 'limits') {
+            if (msg.maxBytes > 0) MAX_PUT_Q_BYTES = msg.maxBytes;
+            if (msg.maxCount > 0) MAX_PUT_Q_COUNT = msg.maxCount;
+            return;
+          }
           if (msg.op === 'purge') {
             putQ.length = 0;
             putQBytes = 0;
@@ -1271,9 +1446,11 @@
 
     function getDynamicHotMax(w, h) {
       const frameBytes = Math.max(1, (w || 640) * (h || 360) * 4);
-      // VRAM-safe GPU ImageBitmap ring (128–256 MB: leaves generous headroom against -36861 OOM while keeping ~40-54 hot frames!)
-      const maxRingMb = Math.max(128, Math.min(256, Math.round((tl.chiGraphics?.ramCacheMb || 8192) * 0.03)));
-      return Math.max(4, Math.min(Math.max(eng.HOT_MAX || 32, 40), Math.floor((maxRingMb * 1024 * 1024) / frameBytes)));
+      const prof = eng.specProfile || computeSpecProfile(eng.sysInfo, eng.health?.gpu, glAccel.rendererName);
+      // Hardware-scaled GPU ImageBitmap ring (64 MB software/4GB -> 112 MB iGPU/8GB -> 256 MB 16GB dGPU -> 320 MB 32GB+ dGPU)
+      const userCap = Math.max(64, Math.round((tl.chiGraphics?.ramCacheMb || prof.recRamCacheMb) * 0.035));
+      const maxRingMb = Math.max(64, Math.min(prof.hotRingMb, userCap));
+      return Math.max(4, Math.min(Math.max(eng.HOT_MAX || 32, 48), Math.floor((maxRingMb * 1024 * 1024) / frameBytes)));
     }
 
     // ------------------------------------------------------------------------
@@ -1769,7 +1946,8 @@
       // Hard byte-budgeted GET cap so rapid scrubbing over evicted 4K frames NEVER allocates GBs of arrayBuffer+ImageData!
       const { w: gw, h: gh } = tl.getRenderDims(false);
       const getBytes = Math.max(1, (gw || 640) * (gh || 360) * 4) * 2;
-      const maxGets = Math.max(2, Math.min(8, Math.floor((128 * 1024 * 1024) / getBytes)));
+      const getBudgetMb = Math.max(64, eng.specProfile?.workerBudgetMb || 128);
+      const maxGets = Math.max(2, Math.min(10, Math.floor((getBudgetMb * 1024 * 1024) / getBytes)));
       if (!drawWhenReady && eng.inFlightGet.size >= maxGets) return;
       if (eng.inFlightGet.size >= maxGets + 2) return;
       if (!hasInRustOrPending(hashHex) && frameIdx >= 0 && frameIdx < eng.frameTiers.length && eng.frameTiers[frameIdx] === 0) return;
@@ -3194,25 +3372,29 @@
       const renderGfxBody = () => {
         const cfg = this.chiGraphics;
         const h = eng.health;
-        const gpuName = h?.gpu?.name || glAccel.rendererName || 'Hardware GPU';
+        const prof = eng.specProfile || computeSpecProfile(eng.sysInfo, h?.gpu, glAccel.rendererName);
+        const gpuName = h?.gpu?.name || eng.sysInfo?.gpuName || glAccel.rendererName || 'Hardware GPU';
         const cStats = h?.cache || { ramBytes: 0, ramFrames: 0, diskBytes: 0, diskFrames: 0, cacheDir: '' };
         const ramUsedMb = (cStats.ramBytes / (1024 * 1024)).toFixed(1);
         const diskUsedGb = ((cStats.diskBytes || 0) / (1024 * 1024 * 1024)).toFixed(2);
         const curCacheDir = cfg.cacheDir || cStats.cacheDir || 'Default';
-        const sysRamGb = eng.totalRamGb || Math.max(8, Math.round(navigator.deviceMemory || 16));
-        const maxRamMb = Math.max(2048, (sysRamGb - 1) * 1024);
-        const curRamMb = Math.max(512, Math.min(maxRamMb, cfg.ramCacheMb || 8192));
-        const curDiskGb = Math.max(1, Math.round((cfg.diskCacheMb || 8192) / 1024));
+        const maxRamMb = prof.maxRamMb;
+        const curRamMb = Math.max(512, Math.min(maxRamMb, cfg.ramCacheMb || prof.recRamCacheMb));
+        const curDiskGb = Math.max(1, Math.round((cfg.diskCacheMb || prof.recDiskCacheMb) / 1024));
         const fmtRamGb = (mb) => (mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb} MB`);
+        const freeDiskTxt = prof.freeDiskGb > 0 ? `Free ${Math.round(prof.freeDiskGb)} GB` : '';
 
         gfxBody.innerHTML = `
           <div class="chi-gpu-card" style="padding:8px 10px;">
             <div class="chi-gpu-card-top">
-              <div style="display:flex; align-items:center; gap:7px;">
-                <i class="ph ph-graphics-card" style="font-size:15px; color:var(--chi-accent);"></i>
-                <span style="font-size:11.5px; font-weight:600; color:var(--tl-text-bright);">${gpuName}</span>
+              <div style="display:flex; align-items:center; gap:7px; min-width:0;">
+                <i class="ph ph-graphics-card" style="font-size:15px; color:var(--chi-accent); flex-shrink:0;"></i>
+                <span style="font-size:11.5px; font-weight:600; color:var(--tl-text-bright); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${gpuName}</span>
               </div>
-              <span class="chi-gpu-pill ${eng.connected ? 'ok' : ''}">${eng.connected ? 'Active' : 'WebGL2'}</span>
+              <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+                <span style="font-size:9.5px; font-family:'Geist Mono',monospace; color:var(--tl-text-dim);">${prof.shortSpecLabel}</span>
+                <span class="chi-gpu-pill ${eng.connected ? 'ok' : ''}">${eng.connected ? 'Active' : 'WebGL2'}</span>
+              </div>
             </div>
           </div>
 
@@ -3220,7 +3402,7 @@
             <label class="chi-gfx-field">
               <span class="chi-set-sec-title">GPU</span>
               <select id="chi-gfx-api" class="tl-select">
-                <option value="auto" ${cfg.gpuAccelMode === 'auto' ? 'selected' : ''}>CUDA / DX12</option>
+                <option value="auto" ${cfg.gpuAccelMode === 'auto' ? 'selected' : ''}>${prof.autoApiLabel}</option>
                 <option value="vulkan" ${cfg.gpuAccelMode === 'vulkan' ? 'selected' : ''}>Vulkan</option>
                 <option value="metal" ${cfg.gpuAccelMode === 'metal' ? 'selected' : ''}>Metal</option>
                 <option value="opencl" ${cfg.gpuAccelMode === 'opencl' ? 'selected' : ''}>OpenCL</option>
@@ -3302,13 +3484,14 @@
                     ${[8, 25, 50, 100].map((g) => `<button type="button" class="tl-btn" data-disk-preset="${g}" style="height:17px; padding:0 4px; font-size:9px; font-family:'Geist Mono',monospace; ${curDiskGb === g ? 'border-color:var(--chi-accent);color:var(--chi-accent);' : ''}">${g}</button>`).join('')}
                   </div>
                 </div>
-                <div style="display:flex; align-items:center; gap:4px;">
+                <div style="display:flex; align-items:center; gap:4px;" title="${freeDiskTxt}">
                   <input id="chi-gfx-disk-gb" class="tl-input" type="number" min="1" max="4096" step="1" value="${curDiskGb}" style="flex:1; height:24px; font-family:'Geist Mono',monospace; text-align:right;">
                   <span style="font-size:10px; font-family:'Geist Mono',monospace; color:var(--tl-text-dim);">GB</span>
                 </div>
               </div>
             </div>
             <div style="display:flex; gap:6px; margin-top:9px;">
+              <button type="button" id="chi-gfx-auto" class="tl-btn" style="height:24px;" title="Auto-tune for this PC"><i class="ph ph-cpu"></i><span>Auto</span></button>
               <button type="button" id="chi-gfx-purge" class="tl-btn" style="height:24px;"><i class="ph ph-trash"></i><span>Purge</span></button>
               <button type="button" id="chi-gfx-open-log" class="tl-btn" style="height:24px;"><i class="ph ph-file-text"></i><span>Log</span></button>
             </div>
@@ -3331,6 +3514,10 @@
             const res = await fetch('/api/cache/pick-dir', { method: 'POST' }).then((r) => r.json());
             if (res && res.path) {
               this.applyChiGraphics({ cacheDir: res.path });
+              try {
+                const sys = await fetch(`/api/system?cacheDir=${encodeURIComponent(res.path)}`).then((r) => r.json());
+                if (sys) { eng.sysInfo = sys; eng.freeDiskGb = sys.freeDiskGb; eng.specProfile = computeSpecProfile(sys, eng.health?.gpu, glAccel.rendererName); }
+              } catch {}
               setTimeout(() => renderGfxBody(), 250);
               this.showToast('Cache folder updated');
             }
@@ -3384,6 +3571,15 @@
         };
         diskGbEl.onchange = applyDiskGb;
         diskGbEl.onblur = applyDiskGb;
+        const autoBtn = gfxBody.querySelector('#chi-gfx-auto');
+        if (autoBtn) {
+          autoBtn.onclick = async () => {
+            applyDetectedSpecLimits(true);
+            await syncEngineConfig();
+            this.requestCompRender();
+            renderGfxBody();
+          };
+        }
         gfxBody.querySelector('#chi-gfx-purge').onclick = async () => {
           await this.purgeChiCache();
           renderGfxBody();

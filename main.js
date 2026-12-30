@@ -507,9 +507,44 @@ async function detectSystemInfo() {
   const totalRamBytes = os.totalmem();
   const totalRamMb = Math.max(2048, Math.round(totalRamBytes / (1024 * 1024)));
   const totalRamGb = Math.max(2, Math.ceil(totalRamBytes / (1024 * 1024 * 1024)));
+  const cpus = os.cpus() || [];
+  const cpuCores = Math.max(1, cpus.length);
+  const cpuModel = (cpus[0]?.model || '').trim().replace(/\s+/g, ' ');
+  const defaultCacheDir = process.platform === 'win32'
+    ? path.join(process.env.LOCALAPPDATA || app.getPath('userData'), 'chi', 'frames')
+    : path.join(app.getPath('cache') || os.tmpdir(), 'chi', 'frames');
+
+  // Probe primary GPU class once via Chromium so first-run defaults respect integrated/software/discrete hardware
+  let gpuName = '';
+  let gpuVendor = 'other';
+  let gpuTier = 'unknown';
+  try {
+    const gpuInfo = await app.getGPUInfo('basic');
+    const gpus = Array.isArray(gpuInfo?.gpuDevice) ? gpuInfo.gpuDevice : [];
+    const primary = gpus.find((g) => g.active) || gpus[0];
+    const desc = String(primary?.description || primary?.deviceString || '').trim();
+    const vid = Number(primary?.vendorId || 0);
+    gpuName = desc;
+    if (vid === 0x10de || /nvidia|geforce|rtx|gtx|quadro/i.test(desc)) gpuVendor = 'nvidia';
+    else if (vid === 0x1002 || /amd|radeon/i.test(desc)) gpuVendor = 'amd';
+    else if (vid === 0x8086 || /intel/i.test(desc)) gpuVendor = 'intel';
+    else if (vid === 0x106b || /apple/i.test(desc)) gpuVendor = 'apple';
+    else if (/swiftshader|llvmpipe|software|basic render|warp/i.test(desc)) gpuVendor = 'software';
+    if (gpuVendor === 'software') gpuTier = 'software';
+    else if (gpuVendor === 'nvidia' || gpuVendor === 'apple' || /\brx\s*\d|radeon\s+pro|arc\s+[ab]\d|rtx|gtx|quadro/i.test(desc)) gpuTier = 'discrete';
+    else if (/intel|uhd|iris|hd graphics|vega\s*\d|radeon\(tm\)\s*graphics/i.test(desc)) gpuTier = 'integrated';
+  } catch {}
+
   cachedSysInfo = {
     backend: enginePort > 0 ? 'electron-rust-gpu' : 'electron-native',
     version: '3.0.0',
+    platform: process.platform,
+    arch: process.arch,
+    cpuCores,
+    cpuModel,
+    gpuName,
+    gpuVendor,
+    gpuTier,
     ffmpegAvailable: ffv.ok,
     ffprobeAvailable: fpv.ok,
     encoders,
@@ -517,10 +552,31 @@ async function detectSystemInfo() {
     preferredH265,
     totalRamMb,
     totalRamGb,
+    defaultCacheDir,
     enginePort,
     engineUrl: enginePort > 0 ? `http://127.0.0.1:${enginePort}` : null
   };
   return cachedSysInfo;
+}
+
+function getDiskSpaceInfo(targetDir) {
+  try {
+    let dir = path.resolve(String(targetDir || ''));
+    while (dir && !fs.existsSync(dir)) {
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    if (dir && typeof fs.statfsSync === 'function') {
+      const st = fs.statfsSync(dir);
+      const bSize = Number(st.bsize || 4096);
+      return {
+        freeDiskGb: Math.max(0, +((Number(st.bavail || st.bfree || 0) * bSize) / 1073741824).toFixed(1)),
+        totalDiskGb: Math.max(0, +((Number(st.blocks || 0) * bSize) / 1073741824).toFixed(1)),
+      };
+    }
+  } catch {}
+  return { freeDiskGb: 0, totalDiskGb: 0 };
 }
 
 function classifyExt(filePath) {
@@ -928,10 +984,18 @@ function startServer(callback) {
     if (cleanUrl.startsWith('/api/')) {
       try {
         if (req.method === 'GET' && cleanUrl === '/api/system') {
-          const info = await detectSystemInfo();
-          info.enginePort = enginePort;
-          info.engineUrl = enginePort > 0 ? `http://127.0.0.1:${enginePort}` : null;
-          info.backend = enginePort > 0 ? 'electron-rust-gpu' : 'electron-native';
+          const base = await detectSystemInfo();
+          const reqCacheDir = parsedUrl.searchParams.get('cacheDir') || base.defaultCacheDir;
+          const disk = getDiskSpaceInfo(reqCacheDir);
+          const info = {
+            ...base,
+            freeRamMb: Math.max(256, Math.round(os.freemem() / (1024 * 1024))),
+            freeDiskGb: disk.freeDiskGb,
+            totalDiskGb: disk.totalDiskGb,
+            enginePort,
+            engineUrl: enginePort > 0 ? `http://127.0.0.1:${enginePort}` : null,
+            backend: enginePort > 0 ? 'electron-rust-gpu' : 'electron-native',
+          };
           return sendJson(res, 200, info);
         }
         if (req.method === 'GET' && cleanUrl === '/api/fonts') {
