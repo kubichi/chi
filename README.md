@@ -1,1 +1,1 @@
-Chi — stands for chicken jockey. 
+Chi - stands for chicken jockey. 
