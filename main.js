@@ -46,7 +46,9 @@ app.commandLine.appendSwitch('force_high_performance_gpu');
 app.commandLine.appendSwitch('enable-gpu-rasterization');
 app.commandLine.appendSwitch('enable-accelerated-2d-canvas');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
-app.commandLine.appendSwitch('js-flags', '--max-old-space-size=4096');
+const bootRamGb = Math.max(2, Math.ceil(os.totalmem() / 1073741824));
+const v8HeapMb = bootRamGb <= 8 ? 1024 : (bootRamGb <= 16 ? 1536 : (bootRamGb <= 24 ? 2048 : 3072));
+app.commandLine.appendSwitch('js-flags', `--max-old-space-size=${v8HeapMb}`);
 
 const WWW_DIR = path.join(__dirname, 'www');
 

@@ -1699,6 +1699,10 @@
       const needsTransparentBg = channels === 'rgba' || channels === 'alpha';
       const origBgColor = this.comp.bgColor;
       const t0 = performance.now();
+      this.pause();
+      this.chiEngine?.cancelBackgroundCache?.();
+      this._isExporting = true;
+      this.invalidatePrecompCache?.();
 
       try {
         for (let f = 0; f < totalFrames; f++) {
@@ -1710,16 +1714,7 @@
           }
 
           const t = rangeStart + f / fps;
-          for (const clip of this.clips) {
-            if (clip.kind === 'video' && t >= clip.start && t < clip.start + clip.duration) {
-              const v = this.ensureClipMediaElement(clip);
-              if (v) {
-                v.pause();
-                const srcT = clip.trimIn + (t - clip.start) * (clip.speed || 1);
-                await this.seekVideoDeterministically(v, srcT);
-              }
-            }
-          }
+          await this.seekExportMediaAt(t);
 
           if (needsTransparentBg) this.comp.bgColor = 'transparent';
           this.renderFrameAt(t, true);
@@ -1788,6 +1783,9 @@
         onProgress?.(0, `Error: ${err.message}`);
         return { ok: false, error: err.message };
       } finally {
+        this._isExporting = false;
+        exportCanvas.width = 1;
+        exportCanvas.height = 1;
         this.comp.bgColor = origBgColor;
         this.resizeCompCanvas(false);
         this.requestCompRender();

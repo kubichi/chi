@@ -106,20 +106,27 @@
           if (entry?.cv) { entry.cv.width = 1; entry.cv.height = 1; }
         }
         precompFrameCache.clear();
+        precompCacheBytes = 0;
         return;
       }
       for (const [key, entry] of precompFrameCache.entries()) {
         if (entry?.compId === compId) {
+          precompCacheBytes = Math.max(0, precompCacheBytes - (entry.bytes || 0));
           if (entry.cv) { entry.cv.width = 1; entry.cv.height = 1; }
           precompFrameCache.delete(key);
         }
       }
     };
 
+    let precompCacheBytes = 0;
+    function getPrecompBudgetBytes() {
+      const gb = Number(tl.chiEngine?.totalRamGb || Math.max(4, Math.round(navigator.deviceMemory || 8)));
+      const mb = gb <= 8 ? 32 : (gb >= 32 ? 96 : 64);
+      return mb * 1024 * 1024;
+    }
     function getPrecompMaxCacheEntries(w, h) {
       const bytesPerFrame = Math.max(1, w * h * 4);
-      const budgetBytes = 96 * 1024 * 1024; // ~96 MB soft budget for nested precomp cache
-      return clamp(Math.floor(budgetBytes / bytesPerFrame), 8, 48);
+      return clamp(Math.floor(getPrecompBudgetBytes() / bytesPerFrame), 4, 36);
     }
 
     function computePrecompFingerprint(pc, compId, nestedT, pw, ph, depth = 0) {
@@ -1112,7 +1119,7 @@
               let current = this.layerCanvas;
               for (const fx of sub.effects) {
                 if (fx.enabled && fx.effectId && fx.effectId !== 'none') {
-                  current = this.applyGrainradEffectToCanvas(current, this.evaluateClipEffectAt(sub, fx, slt), nestedT, false, { preserveAlpha: false, clip: sub, localT: slt });
+                  current = this.applyGrainradEffectToCanvas(current, this.evaluateClipEffectAt(sub, fx, slt), nestedT, Boolean(this._isExporting), { preserveAlpha: false, clip: sub, localT: slt });
                 }
               }
               compositeSub(ctx, current, tr.blendMode || 'source-over', effOp, w, h);
@@ -1158,7 +1165,7 @@
           if (subHasFx) {
             for (const fx of sub.effects) {
               if (fx.enabled && fx.effectId && fx.effectId !== 'none') {
-                subLayer = this.applyGrainradEffectToCanvas(subLayer, this.evaluateClipEffectAt(sub, fx, slt), nestedT, false, { preserveAlpha: true, clip: sub, localT: slt });
+                subLayer = this.applyGrainradEffectToCanvas(subLayer, this.evaluateClipEffectAt(sub, fx, slt), nestedT, Boolean(this._isExporting), { preserveAlpha: true, clip: sub, localT: slt });
               }
             }
           }
@@ -1196,7 +1203,8 @@
         const pCtx = buf.ctx;
 
         // Per-precomp frame cache lookup keyed by (preCompId, quantTime, contentFingerprint, dims)
-        const cacheAllowed = this.chiGraphics?.cacheEnabled !== false;
+        // Disabled during export so every exported frame reads fresh pixels directly from deterministically-seeked videos!
+        const cacheAllowed = this.chiGraphics?.cacheEnabled !== false && !this._isExporting;
         const fpInfo = cacheAllowed ? computePrecompFingerprint(pc, clip.preCompId, nestedT, pw, ph, depth) : null;
         const cacheKey = fpInfo ? `${clip.preCompId}|${fpInfo.quantF}|${pw}x${ph}|${fpInfo.fpHex}` : null;
 
@@ -1286,7 +1294,7 @@
                 let current = this.layerCanvas;
                 for (const fx of sub.effects) {
                   if (fx.enabled && fx.effectId && fx.effectId !== 'none') {
-                    current = this.applyGrainradEffectToCanvas(current, this.evaluateClipEffectAt(sub, fx, slt), nestedT, false, { preserveAlpha: false, clip: sub, localT: slt });
+                    current = this.applyGrainradEffectToCanvas(current, this.evaluateClipEffectAt(sub, fx, slt), nestedT, Boolean(this._isExporting), { preserveAlpha: false, clip: sub, localT: slt });
                   }
                 }
                 if (typeof this.applyClipMaskAndMatte === 'function' && sub.masks && sub.masks.length > 0) {
@@ -1305,7 +1313,7 @@
             if (sub.effects && sub.effects.length > 0) {
               for (const fx of sub.effects) {
                 if (fx.enabled && fx.effectId && fx.effectId !== 'none') {
-                  subLayer = this.applyGrainradEffectToCanvas(subLayer, this.evaluateClipEffectAt(sub, fx, slt), nestedT, false, { preserveAlpha: true, clip: sub, localT: slt });
+                  subLayer = this.applyGrainradEffectToCanvas(subLayer, this.evaluateClipEffectAt(sub, fx, slt), nestedT, Boolean(this._isExporting), { preserveAlpha: true, clip: sub, localT: slt });
                 }
               }
             }
@@ -1325,12 +1333,15 @@
           }
         }
 
-        // Snapshot freshly rendered precomp frame into LRU cache (if all nested video frames were ready!)
-        if (cacheKey && fpInfo && fpInfo.canCache && !this._isAdjustingFx && !this._drawingShape) {
+        // Snapshot freshly rendered precomp frame into strict byte-budgeted LRU cache!
+        if (cacheKey && fpInfo && fpInfo.canCache && !this._isExporting && !this._isAdjustingFx && !this._drawingShape) {
+          const entryBytes = Math.max(1, pw * ph * 4);
+          const budgetBytes = getPrecompBudgetBytes();
           const maxEntries = getPrecompMaxCacheEntries(pw, ph);
-          while (precompFrameCache.size >= maxEntries) {
+          while (precompFrameCache.size > 0 && (precompFrameCache.size >= maxEntries || precompCacheBytes + entryBytes > budgetBytes)) {
             const oldestKey = precompFrameCache.keys().next().value;
             const oldest = precompFrameCache.get(oldestKey);
+            precompCacheBytes = Math.max(0, precompCacheBytes - (oldest?.bytes || 0));
             if (oldest?.cv) { oldest.cv.width = 1; oldest.cv.height = 1; }
             precompFrameCache.delete(oldestKey);
           }
@@ -1339,7 +1350,8 @@
           snapCv.height = ph;
           const snapCtx = snapCv.getContext('2d', { alpha: true });
           snapCtx.drawImage(buf.cv, 0, 0, pw, ph);
-          precompFrameCache.set(cacheKey, { cv: snapCv, compId: clip.preCompId, w: pw, h: ph });
+          precompFrameCache.set(cacheKey, { cv: snapCv, compId: clip.preCompId, w: pw, h: ph, bytes: entryBytes });
+          precompCacheBytes += entryBytes;
         }
 
         if (pw === w && ph === h) return buf.cv;
@@ -1921,7 +1933,11 @@
       document.body.appendChild(pill);
 
       this.pause();
+      this.chiEngine?.cancelBackgroundCache?.();
+      this._isExporting = true;
+      this.invalidatePrecompCache?.();
       let sessionId = null;
+      let readCanvas = null;
       try {
         // Switch temporarily into the composition to render it cleanly at full resolution
         if (prevActiveId !== pc.id) this.switchActiveComp(pc.id);
@@ -1950,13 +1966,14 @@
         if (!startJson?.sessionId) throw new Error(startJson?.error || 'Export start failed');
         sessionId = startJson.sessionId;
 
-        const readCanvas = document.createElement('canvas');
+        readCanvas = document.createElement('canvas');
         readCanvas.width = w; readCanvas.height = h;
         const readCtx = readCanvas.getContext('2d', { willReadFrequently: true });
 
         for (let f = 0; f < totalFrames; f++) {
           const t = f / fps;
-          await this.chiEngine?.seekAllVideosToTime?.(t);
+          if (typeof this.seekExportMediaAt === 'function') await this.seekExportMediaAt(t);
+          else await this.chiEngine?.seekAllVideosToTime?.(t);
           this.renderFrameAt(t, true);
           readCtx.clearRect(0, 0, w, h);
           readCtx.drawImage(this.compCanvas, 0, 0, w, h);
@@ -2031,6 +2048,10 @@
         this.showToast?.(`Pre-render failed: ${e.message || e}`, 2600);
         return false;
       } finally {
+        this._isExporting = false;
+        if (readCanvas) { readCanvas.width = 1; readCanvas.height = 1; }
+        this.resizeCompCanvas(false);
+        this.requestCompRender();
         pill.remove();
       }
     };

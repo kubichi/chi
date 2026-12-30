@@ -5957,8 +5957,8 @@
       el.playsInline = true;
       if (clip.kind === 'video') el.muted = true; // Keep video hardware-only muted until fallback needed (zero WASAPI stall!)
       el.src = media.url;
-      el.addEventListener('loadeddata', () => this.requestCompRender());
-      el.addEventListener('seeked', () => this.requestCompRender());
+      el.addEventListener('loadeddata', () => { if (!this._isExporting && !this._isBgCachingRender) this.requestCompRender(); });
+      el.addEventListener('seeked', () => { if (!this._isExporting && !this._isBgCachingRender) this.requestCompRender(); });
       if (clip.kind === 'video' && typeof el.requestVideoFrameCallback === 'function') {
         el._chiPresentedSeq = 0;
         el._chiLastMediaTime = -1;
@@ -6026,8 +6026,8 @@
         }
       }
       for (const c of allClips) {
-        if (c.kind === 'video' || c.kind === 'audio') {
-          this.ensureClipMediaElement(c, c.kind === 'video' && !activeIds.has(c.id));
+        if (c.kind === 'audio') {
+          this.ensureClipMediaElement(c, false);
         }
       }
     }
@@ -8282,8 +8282,8 @@
           srcEl = v;
           sw = v.videoWidth;
           sh = v.videoHeight;
-          // Only save clean fallback frame when paused/scrubbing and not mid-seek (never during playback or background pre-caching!)
-          if (meta && !v.seeking && !this.isPlaying && !this._isBgCachingRender) {
+          // Only save clean fallback frame when paused/scrubbing and not mid-seek (never during playback, export, or background pre-caching!)
+          if (meta && !v.seeking && !this.isPlaying && !this._isBgCachingRender && !this._isExporting) {
             if (!meta.lastFrameCanvas) meta.lastFrameCanvas = document.createElement('canvas');
             if (meta.lastFrameCanvas.width !== w || meta.lastFrameCanvas.height !== h) {
               meta.lastFrameCanvas.width = w;
@@ -8296,7 +8296,7 @@
             lc.clearRect(0, 0, w, h);
             lc.drawImage(v, (w - dw) / 2, (h - dh) / 2, dw, dh);
           }
-        } else if (meta && meta.lastFrameCanvas) {
+        } else if (meta && meta.lastFrameCanvas && !this._isExporting) {
           ctx.drawImage(meta.lastFrameCanvas, 0, 0, w, h);
           return this.layerCanvas;
         }
@@ -8701,6 +8701,12 @@
             continue;
           }
           if (clip.kind !== 'video' && clip.kind !== 'audio') continue;
+          const inRange = tSec >= clip.start && tSec < clip.start + clip.duration;
+          if (!inRange) {
+            const existing = this.clipMediaEls.get(clip.id);
+            if (existing && !existing.paused) try { existing.pause(); } catch {}
+            continue;
+          }
           const webAudioOwned = this.isClipAudioManagedByWebAudio(clip);
           // Standalone audio clips managed by Web Audio don't need HTMLAudioElement playback at all!
           if (clip.kind === 'audio' && webAudioOwned) {
@@ -8713,12 +8719,6 @@
           if (!el) continue;
           const meta = this.clipSeekMeta.get(clip.id) || { lastSeekMs: 0, lastFrameCanvas: null };
           this.clipSeekMeta.set(clip.id, meta);
-
-          const inRange = tSec >= clip.start && tSec < clip.start + clip.duration;
-          if (!inRange) {
-            if (!el.paused) el.pause();
-            continue;
-          }
 
           const effT = (playing && this.shuttleSpeed > 0)
             ? tSec
@@ -13821,52 +13821,184 @@
     // ========================================================================
 
     async seekVideoDeterministically(video, targetTime) {
-      if (!video || video.readyState < 1) return;
+      if (!video) return;
+      if (video.preload === 'metadata' || video.preload === 'none') {
+        video.preload = 'auto';
+      }
+      if (video.readyState < 1) {
+        if (video.networkState === 0 && video.src) {
+          try { video.load(); } catch {}
+        }
+        await new Promise((resolve) => {
+          let done = false;
+          const fin = () => {
+            if (done) return;
+            done = true;
+            video.removeEventListener('loadedmetadata', fin);
+            video.removeEventListener('loadeddata', fin);
+            video.removeEventListener('error', fin);
+            resolve();
+          };
+          video.addEventListener('loadedmetadata', fin, { once: true });
+          video.addEventListener('loadeddata', fin, { once: true });
+          video.addEventListener('error', fin, { once: true });
+          setTimeout(fin, 2500);
+        });
+      }
+      if (video.readyState < 1) return;
       const clamped = clamp(targetTime, 0, Math.max(0, (video.duration || 100) - 0.01));
-      if (Math.abs(video.currentTime - clamped) < 0.004 && video.readyState >= 2) return;
+      if (Math.abs(video.currentTime - clamped) < 0.004 && video.readyState >= 2 && !video.seeking) return;
       await new Promise((resolve) => {
         let done = false;
         const finish = () => {
           if (done) return;
           done = true;
           video.removeEventListener('seeked', finish);
+          video.removeEventListener('error', finish);
           resolve();
         };
-        video.addEventListener('seeked', finish);
-        try { video.currentTime = clamped; } catch { finish(); }
-        setTimeout(finish, 1200);
+        video.addEventListener('seeked', finish, { once: true });
+        video.addEventListener('error', finish, { once: true });
+        try {
+          if (Math.abs(video.currentTime - clamped) >= 0.004) video.currentTime = clamped;
+          else if (!video.seeking) { finish(); return; }
+        } catch { finish(); }
+        setTimeout(finish, 1500);
       });
     }
 
-    collectExportAudioClips(rangeStart, rangeEnd) {
-      const hasSolo = this.tracks.some((t) => t.solo);
-      const specs = [];
-      for (const clip of this.clips) {
-        if (clip.kind !== 'audio' && clip.kind !== 'video') continue;
-        if (clip.audioDetached) continue;
-        const media = this.mediaBin.find((m) => m.id === clip.mediaId);
-        if (!media || !media.path || (!media.hasAudio && clip.kind !== 'audio')) continue;
-        const trk = this.tracks.find((t) => t.id === clip.trackId);
-        if (!trk || trk.muted || (hasSolo && !trk.solo)) continue;
-        if ((clip.volume ?? 1) <= 0.001) continue;
+    async seekExportMediaAt(timeSec) {
+      const activeEls = new Set();
+      const tasks = [];
+      const visit = (clipsArr, tracksArr, tSec, depth = 0) => {
+        if (!Array.isArray(clipsArr) || depth > 6) return;
+        const fldVis = new Map();
+        const hasSolo = Array.isArray(tracksArr) && tracksArr.some((tr) => tr.kind !== 'audio' && tr.kind !== 'folder' && tr.solo);
+        for (const tr of (tracksArr || [])) {
+          if (tr.kind === 'folder') fldVis.set(tr.id, Boolean(tr.visible));
+        }
+        for (const clip of clipsArr) {
+          if (tSec < clip.start || tSec >= clip.start + clip.duration) continue;
+          const trk = tracksArr?.find((tr) => tr.id === clip.trackId);
+          if (!trk || !trk.visible) continue;
+          if (trk.folderId && fldVis.get(trk.folderId) === false) continue;
+          if (hasSolo && !trk.solo && clip.kind !== 'camera' && clip.kind !== 'light' && clip.kind !== 'null') continue;
 
-        const cStart = Math.max(clip.start, rangeStart);
-        const cEnd = Math.min(clip.start + clip.duration, rangeEnd);
-        if (cEnd <= cStart + 0.01) continue;
-
-        const offsetInClip = cStart - clip.start;
-        const speed = clamp(clip.speed || 1, 0.25, 4);
-        specs.push({
-          path: media.path,
-          start: cStart - rangeStart,
-          trimIn: clip.trimIn + offsetInClip * speed,
-          duration: cEnd - cStart,
-          volume: clip.volume ?? 1,
-          speed,
-          fadeIn: offsetInClip === 0 ? (clip.fadeIn || 0) : 0,
-          fadeOut: cEnd >= clip.start + clip.duration - 0.005 ? (clip.fadeOut || 0) : 0,
-        });
+          if (clip.kind === 'precomp' && clip.preCompId) {
+            const pc = clip.preCompId === 'root'
+              ? this._rootCompStash
+              : (this.preComps || []).find((x) => x.id === clip.preCompId);
+            if (pc) {
+              const spd = clamp(clip.speed || 1, 0.1, 8.0);
+              const localT = clamp(tSec - clip.start, 0, clip.duration);
+              const rawNt = (clip.timeRemapEnabled && clip.keyframes?.timeRemap?.length > 0 && typeof this.evalClipKeyframedValue === 'function')
+                ? this.evalClipKeyframedValue(clip, 'timeRemap', localT, localT)
+                : (clip.reversed
+                  ? ((clip.trimIn || 0) + Math.max(0, clip.duration - localT) * spd)
+                  : ((clip.trimIn || 0) + localT * spd));
+              let nt = clamp(rawNt, 0, Math.max(0.01, pc.comp?.duration || 3600));
+              if (pc.comp?.preserveFpsWhenNested && pc.comp?.fps > 0) {
+                nt = Math.floor(nt * pc.comp.fps + 1e-4) / pc.comp.fps;
+              }
+              visit(pc.clips, pc.tracks, nt, depth + 1);
+            }
+            continue;
+          }
+          if (clip.kind !== 'video') continue;
+          const v = this.ensureClipMediaElement(clip, false);
+          if (!v) continue;
+          activeEls.add(v);
+          if (!v.paused) try { v.pause(); } catch {}
+          const speed = clamp(clip.speed || 1, 0.1, 8.0);
+          const localT = clamp(tSec - clip.start, 0, clip.duration);
+          const maxSrc = Math.max(0.05, clip.sourceDuration || (v.duration > 0 && Number.isFinite(v.duration) ? v.duration : 3600));
+          const rawSrcT = clip.freezeFrame
+            ? (clip.freezeTime ?? clip.trimIn ?? 0)
+            : (clip.reversed
+              ? ((clip.trimIn || 0) + Math.max(0, clip.duration - localT) * speed)
+              : ((clip.trimIn || 0) + localT * speed));
+          const srcT = clamp(rawSrcT, 0, Math.max(0, maxSrc - 0.02));
+          tasks.push(this.seekVideoDeterministically(v, srcT));
+        }
+      };
+      visit(this.clips, this.tracks, timeSec, 0);
+      // Pause inactive video decoders (and recycle them if total decoders exceed PC cap so 4K multi-scene exports never OOM!)
+      if (this.clipMediaEls) {
+        const prof = this.chiEngine?.specProfile;
+        const maxExpDec = Math.max(4, Math.min(prof?.maxHotVideoDecoders || 8, this.chiGraphics?.maxHotVideoDecoders || 8));
+        let vidCount = 0;
+        for (const el of this.clipMediaEls.values()) {
+          if (el && el.tagName === 'VIDEO') vidCount++;
+        }
+        for (const [cid, el] of this.clipMediaEls.entries()) {
+          if (!el || el.tagName !== 'VIDEO' || activeEls.has(el)) continue;
+          if (!el.paused) try { el.pause(); } catch {}
+          if (vidCount > maxExpDec) {
+            try {
+              el.removeAttribute('src');
+              el.load();
+              el._chiPrewarmed = false;
+              el._chiPreseekTarget = null;
+            } catch {}
+            const meta = this.clipSeekMeta?.get(cid);
+            if (meta?.lastFrameCanvas) {
+              meta.lastFrameCanvas.width = 1;
+              meta.lastFrameCanvas.height = 1;
+              meta.lastFrameCanvas = null;
+            }
+            this.clipMediaEls.delete(cid);
+            vidCount--;
+          }
+        }
       }
+      if (tasks.length > 0) await Promise.all(tasks);
+    }
+
+    collectExportAudioClips(rangeStart, rangeEnd) {
+      const specs = [];
+      const collect = (clipsArr, tracksArr, rStart, rEnd, outOffset, speedScale, volScale, depth = 0) => {
+        if (!Array.isArray(clipsArr) || !Array.isArray(tracksArr) || depth > 6) return;
+        const hasSolo = tracksArr.some((t) => t.solo);
+        for (const clip of clipsArr) {
+          const trk = tracksArr.find((t) => t.id === clip.trackId);
+          if (!trk || trk.muted || (hasSolo && !trk.solo)) continue;
+          const cStart = Math.max(clip.start, rStart);
+          const cEnd = Math.min(clip.start + clip.duration, rEnd);
+          if (cEnd <= cStart + 0.01) continue;
+          const offsetInClip = cStart - clip.start;
+          const clipVol = (clip.volume ?? 1) * volScale;
+          if (clipVol <= 0.001) continue;
+
+          if (clip.kind === 'precomp' && clip.preCompId) {
+            const pc = clip.preCompId === 'root'
+              ? this._rootCompStash
+              : (this.preComps || []).find((x) => x.id === clip.preCompId);
+            if (pc && !clip.reversed) {
+              const spd = clamp(clip.speed || 1, 0.1, 8.0);
+              const subStart = (clip.trimIn || 0) + offsetInClip * spd;
+              const subEnd = subStart + (cEnd - cStart) * spd;
+              collect(pc.clips, pc.tracks, subStart, subEnd, outOffset + (cStart - rStart) / speedScale, speedScale * spd, clipVol, depth + 1);
+            }
+            continue;
+          }
+          if (clip.kind !== 'audio' && clip.kind !== 'video') continue;
+          if (clip.audioDetached) continue;
+          const media = this.mediaBin.find((m) => m.id === clip.mediaId);
+          if (!media || !media.path || (!media.hasAudio && clip.kind !== 'audio')) continue;
+          const speed = clamp((clip.speed || 1) * speedScale, 0.25, 4);
+          specs.push({
+            path: media.path,
+            start: outOffset + (cStart - rStart) / speedScale,
+            trimIn: (clip.trimIn || 0) + offsetInClip * (clip.speed || 1),
+            duration: (cEnd - cStart) / speedScale,
+            volume: clipVol,
+            speed,
+            fadeIn: offsetInClip === 0 ? (clip.fadeIn || 0) : 0,
+            fadeOut: cEnd >= clip.start + clip.duration - 0.005 ? (clip.fadeOut || 0) : 0,
+          });
+        }
+      };
+      collect(this.clips, this.tracks, rangeStart, rangeEnd, 0, 1, 1, 0);
       return specs;
     }
 
@@ -14031,6 +14163,10 @@
       const exportCtx = exportCanvas.getContext('2d', { willReadFrequently: true });
 
       const t0 = performance.now();
+      this.pause();
+      this.chiEngine?.cancelBackgroundCache?.();
+      this._isExporting = true;
+      this.invalidatePrecompCache?.();
       try {
         for (let f = 0; f < totalFrames; f++) {
           if (this._exportCancel) {
@@ -14041,16 +14177,7 @@
           }
 
           const t = rangeStart + f / fps;
-          for (const clip of this.clips) {
-            if (clip.kind === 'video' && t >= clip.start && t < clip.start + clip.duration) {
-              const v = this.ensureClipMediaElement(clip);
-              if (v) {
-                v.pause();
-                const srcT = clip.trimIn + (t - clip.start) * (clip.speed || 1);
-                await this.seekVideoDeterministically(v, srcT);
-              }
-            }
-          }
+          await this.seekExportMediaAt(t);
 
           this.renderFrameAt(t, true);
           exportCtx.clearRect(0, 0, ew, eh);
@@ -14090,6 +14217,9 @@
         onProgress?.(0, `Error: ${err.message}`);
         return { ok: false, error: err.message };
       } finally {
+        this._isExporting = false;
+        exportCanvas.width = 1;
+        exportCanvas.height = 1;
         this.resizeCompCanvas(false);
         this.requestCompRender();
       }
@@ -14101,14 +14231,23 @@
       const chunks = [];
       const rec = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp9' });
       rec.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
+      this.pause();
+      this.chiEngine?.cancelBackgroundCache?.();
+      this._isExporting = true;
+      this.invalidatePrecompCache?.();
       rec.start();
-      const totalFrames = Math.max(1, Math.ceil((rEnd - rStart) * fps));
-      for (let f = 0; f < totalFrames; f++) {
-        const t = rStart + f / fps;
-        this.renderFrameAt(t, true);
-        pFill.style.width = `${(((f + 1) / totalFrames) * 100).toFixed(1)}%`;
-        pStatus.textContent = `Recording WebM frame ${f + 1}/${totalFrames}`;
-        await new Promise((r) => setTimeout(r, 1000 / fps));
+      try {
+        const totalFrames = Math.max(1, Math.ceil((rEnd - rStart) * fps));
+        for (let f = 0; f < totalFrames; f++) {
+          const t = rStart + f / fps;
+          await this.seekExportMediaAt(t);
+          this.renderFrameAt(t, true);
+          pFill.style.width = `${(((f + 1) / totalFrames) * 100).toFixed(1)}%`;
+          pStatus.textContent = `Recording WebM frame ${f + 1}/${totalFrames}`;
+          await new Promise((r) => setTimeout(r, 1000 / fps));
+        }
+      } finally {
+        this._isExporting = false;
       }
       await new Promise((resolve) => { rec.onstop = resolve; rec.stop(); });
       const blob = new Blob(chunks, { type: 'video/webm' });

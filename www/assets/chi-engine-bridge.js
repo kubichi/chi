@@ -108,15 +108,15 @@
     else if (gpuTier === 'integrated' || totalRamGb <= 12) maxHotVideoDecoders = 6;
     else if (totalRamGb >= 32 && cpuCores >= 8) maxHotVideoDecoders = 12;
 
-    let hotRingMb = 192;
+    let hotRingMb = 160;
     if (gpuTier === 'software' || totalRamGb <= 4) hotRingMb = 64;
-    else if (gpuTier === 'integrated' || totalRamGb <= 8) hotRingMb = 112;
-    else if (totalRamGb >= 32 && gpuTier === 'discrete') hotRingMb = 320;
-    else if (totalRamGb >= 16 && gpuTier === 'discrete') hotRingMb = 256;
-    if (freeRamGb > 0 && freeRamGb < 1.5) hotRingMb = Math.min(hotRingMb, 96);
+    else if (gpuTier === 'integrated' || totalRamGb <= 8) hotRingMb = 96;
+    else if (totalRamGb >= 32 && gpuTier === 'discrete') hotRingMb = 256;
+    else if (totalRamGb >= 16 && gpuTier === 'discrete') hotRingMb = 160;
+    if (freeRamGb > 0 && freeRamGb < 2.0) hotRingMb = Math.min(hotRingMb, 80);
 
-    const workerBudgetMb = totalRamGb <= 8 ? 64 : (totalRamGb >= 32 ? 192 : 128);
-    const workerMaxCount = totalRamGb <= 8 ? 6 : (totalRamGb >= 32 ? 16 : 12);
+    const workerBudgetMb = totalRamGb <= 8 ? 48 : (totalRamGb >= 32 ? 160 : 96);
+    const workerMaxCount = totalRamGb <= 8 ? 4 : (totalRamGb >= 32 ? 14 : 8);
 
     const msaaSamples = gpuTier === 'discrete' ? 4 : (gpuTier === 'integrated' ? 2 : 0);
     const motionBlurSamples = gpuTier === 'discrete' ? 8 : 4;
@@ -1000,6 +1000,7 @@
       // Hot GPU-ready ImageBitmap ring buffer (zero-copy GPU blit in ~0.06ms, zero CPU stall!)
       hotBitmaps: new Map(), // hashHex -> ImageBitmap
       hotOrder: [],
+      hotBytes: 0,
       HOT_MAX: 360,
       // Per-frame hashes, active-content mask & tier map for #tl-ruler-canvas green/blue cache bar!
       frameHashes: [],
@@ -1199,6 +1200,7 @@
       }
       eng.hotBitmaps.clear();
       eng.hotOrder.length = 0;
+      eng.hotBytes = 0;
       eng.uploadedHashes.clear();
       eng.renderedVoidHashes.clear();
       eng.pendingUploadHashes.clear();
@@ -1406,9 +1408,10 @@
         return false;
       }
       const w = ensureCacheWorker();
-      // Byte-budgeted worker queue cap (~160 MB max in-flight: prevents silent drops on multi-frame bursts!)
+      // Byte-budgeted worker queue cap derived from PC RAM budget (prevents renderer/worker bloat on 8-16GB PCs!)
       const frameBytes = Math.max(1, (bmp.width || 640) * (bmp.height || 360) * 4);
-      const maxWorkerPending = Math.max(3, Math.min(28, Math.floor((160 * 1024 * 1024) / frameBytes)));
+      const qBudgetMb = Math.max(48, eng.specProfile?.workerBudgetMb || 96);
+      const maxWorkerPending = Math.max(2, Math.min(18, Math.floor((qBudgetMb * 1024 * 1024) / frameBytes)));
       if (!w || eng.workerPutPending >= maxWorkerPending) {
         if (takeOwnership) { try { bmp.close(); } catch {} }
         eng.pendingUploadHashes.delete(hashHex);
@@ -1444,13 +1447,16 @@
       }
     }
 
+    function getHotRingBudgetBytes() {
+      const prof = eng.specProfile || computeSpecProfile(eng.sysInfo, eng.health?.gpu, glAccel.rendererName);
+      const userCapMb = Math.max(64, Math.round((tl.chiGraphics?.ramCacheMb || prof.recRamCacheMb) * 0.03));
+      const maxRingMb = Math.max(64, Math.min(prof.hotRingMb, userCapMb));
+      return maxRingMb * 1024 * 1024;
+    }
+
     function getDynamicHotMax(w, h) {
       const frameBytes = Math.max(1, (w || 640) * (h || 360) * 4);
-      const prof = eng.specProfile || computeSpecProfile(eng.sysInfo, eng.health?.gpu, glAccel.rendererName);
-      // Hardware-scaled GPU ImageBitmap ring (64 MB software/4GB -> 112 MB iGPU/8GB -> 256 MB 16GB dGPU -> 320 MB 32GB+ dGPU)
-      const userCap = Math.max(64, Math.round((tl.chiGraphics?.ramCacheMb || prof.recRamCacheMb) * 0.035));
-      const maxRingMb = Math.max(64, Math.min(prof.hotRingMb, userCap));
-      return Math.max(4, Math.min(Math.max(eng.HOT_MAX || 32, 48), Math.floor((maxRingMb * 1024 * 1024) / frameBytes)));
+      return Math.max(4, Math.min(Math.max(eng.HOT_MAX || 32, 48), Math.floor(getHotRingBudgetBytes() / frameBytes)));
     }
 
     // ------------------------------------------------------------------------
@@ -1747,26 +1753,29 @@
       const prevIdx = eng.hotOrder.indexOf(hashHex);
       if (prevIdx !== -1) eng.hotOrder.splice(prevIdx, 1);
       if (eng.hotBitmaps.has(hashHex)) {
-        try { eng.hotBitmaps.get(hashHex).close(); } catch {}
+        const prev = eng.hotBitmaps.get(hashHex);
+        eng.hotBytes = Math.max(0, (eng.hotBytes || 0) - ((prev?.width || 0) * (prev?.height || 0) * 4));
+        try { prev.close(); } catch {}
       }
       eng.hotBitmaps.set(hashHex, bmp);
       eng.hotOrder.push(hashHex);
+      eng.hotBytes = (eng.hotBytes || 0) + ((bmp.width || 0) * (bmp.height || 0) * 4);
+      const maxRingBytes = getHotRingBudgetBytes();
       const dynamicMax = getDynamicHotMax(bmp.width, bmp.height);
       let evictedAny = false;
-      while (eng.hotOrder.length > dynamicMax) {
+      while (eng.hotOrder.length > 0 && (eng.hotBytes > maxRingBytes || eng.hotOrder.length > dynamicMax)) {
         const old = eng.hotOrder.shift();
         if (old && old !== hashHex && eng.hotBitmaps.has(old)) {
           const oldBmp = eng.hotBitmaps.get(old);
+          eng.hotBytes = Math.max(0, (eng.hotBytes || 0) - ((oldBmp?.width || 0) * (oldBmp?.height || 0) * 4));
           eng.hotBitmaps.delete(old);
-          // ZERO-STALL EVICTION: Zero-copy transfer oldBmp to Off-Thread Cache Worker -> Rust 8GB LZ4 RAM Cache!
-          // Takes ~0.01ms on main thread (ZERO getImageData stall, ZERO extra VRAM, ZERO lost frames!)
+          // ZERO-STALL EVICTION: Zero-copy transfer oldBmp to Off-Thread Cache Worker -> Rust LZ4 RAM Cache!
           const isActivelyScrubbingFx = Boolean(tl._isAdjustingFx);
           if (!isActivelyScrubbingFx && eng.connected && !hasInRustOrPending(old)) {
             transferBitmapToRustWorker(old, oldBmp, true);
           } else {
             try { oldBmp.close(); } catch {}
           }
-          // Rust out-of-process 8GB LZ4 RAM cache IS the RAM cache -> keep tier 2 (GREEN) if safely stored in Rust!
           const nextTier = hasInRustOrPending(old) ? 2 : 0;
           for (let f = 0; f < eng.frameHashes.length; f++) {
             if (eng.frameHashes[f] === old) eng.frameTiers[f] = nextTier;
@@ -1882,7 +1891,9 @@
             eng.frameTiers[frameIdx] = 2;
           }
           if (!encodedByHw && eng.connected && !eng.uploadedHashes.has(hashHex) && !eng.pendingUploadHashes.has(hashHex)) {
-            uploadBitmapToRustIdle(hashHex, bmp, Boolean(uploadToRustNow));
+            if (uploadToRustNow || !tl.isPlaying || eng.workerPutPending < 2) {
+              uploadBitmapToRustIdle(hashHex, bmp, Boolean(uploadToRustNow));
+            }
           }
           const now = performance.now();
           const minInterval = (tl.isPlaying && !tl._aeCachingPass) ? 140 : 80;
@@ -2409,6 +2420,12 @@
 
     // Look-ahead pre-warm upcoming clip/precomp video decoders so short back-to-back precomps (e.g. 0.4s) never stutter!
     eng.prewarmUpcomingVideos = function (timeSec, horizonSec = 1.6) {
+      const prof = eng.specProfile || computeSpecProfile(eng.sysInfo, eng.health?.gpu, glAccel.rendererName);
+      const maxHot = Math.max(4, Math.min(prof.maxHotVideoDecoders || 8, tl.chiGraphics?.maxHotVideoDecoders || 8));
+      let curVidCount = 0;
+      if (tl.clipMediaEls) {
+        for (const el of tl.clipMediaEls.values()) if (el && el.tagName === 'VIDEO') curVidCount++;
+      }
       const visit = (clipsArr, tracksArr, tSec, winEnd, depth = 0, isUpcoming = false) => {
         if (!Array.isArray(clipsArr) || depth > 5) return;
         for (let i = 0; i < clipsArr.length; i++) {
@@ -2427,7 +2444,12 @@
               visit(pc.clips, pc.tracks, nt, nEnd, depth + 1, upcoming);
             }
           } else if (c.kind === 'video') {
-            const v = tl.ensureClipMediaElement ? tl.ensureClipMediaElement(c, false) : tl.clipMediaEls?.get(c.id);
+            let v = tl.clipMediaEls?.get(c.id);
+            if (!v) {
+              if (upcoming && curVidCount >= maxHot) continue;
+              v = tl.ensureClipMediaElement ? tl.ensureClipMediaElement(c, false) : null;
+              if (v) curVidCount++;
+            }
             if (!v) continue;
             if (v.preload === 'metadata') v.preload = 'auto';
             if (v.readyState === 0 && v.src && !v._chiPrewarmed) {
@@ -2647,30 +2669,72 @@
     // ------------------------------------------------------------------------
     const origSyncMedia = tl.syncMediaElementsForTime.bind(tl);
     tl.syncMediaElementsForTime = function (timeSec, playing, forceSeek = false) {
-      const maxHot = Math.max(4, this.chiGraphics.maxHotVideoDecoders || 10);
+      const res = origSyncMedia(timeSec, playing, forceSeek);
+      const prof = eng.specProfile || computeSpecProfile(eng.sysInfo, eng.health?.gpu, glAccel.rendererName);
+      const maxHot = Math.max(4, Math.min(prof.maxHotVideoDecoders || 8, this.chiGraphics.maxHotVideoDecoders || 8));
       if (this.clipMediaEls && this.clipMediaEls.size > maxHot) {
-        const candidates = [];
-        for (const c of this.clips) {
-          if (c.kind !== 'video') continue;
-          const el = this.clipMediaEls.get(c.id);
-          if (!el) continue;
-          const dist = timeSec < c.start ? (c.start - timeSec) : (timeSec > c.start + c.duration ? (timeSec - (c.start + c.duration)) : 0);
-          if (dist > 4.5) candidates.push({ id: c.id, el, dist });
+        let videoCount = 0;
+        for (const el of this.clipMediaEls.values()) {
+          if (el && el.tagName === 'VIDEO') videoCount++;
         }
-        candidates.sort((a, b) => b.dist - a.dist);
-        let activeCount = this.clipMediaEls.size;
-        for (const item of candidates) {
-          if (activeCount <= maxHot) break;
-          try {
-            item.el.pause();
-            item.el.removeAttribute('src');
-            item.el.load();
-          } catch {}
-          this.clipMediaEls.delete(item.id);
-          activeCount--;
+        if (videoCount > maxHot) {
+          // Compute true parent-timeline distance for ALL video clips (including deeply nested precomps!)
+          const minDistById = new Map();
+          const referencedIds = new Set();
+          const visitClips = (clipsArr, parentStart, parentDur, parentScaleSpd, depth = 0) => {
+            if (!Array.isArray(clipsArr) || depth > 6) return;
+            for (let i = 0; i < clipsArr.length; i++) {
+              const c = clipsArr[i];
+              const cStart = depth === 0 ? c.start : (parentStart + Math.max(0, c.start) / parentScaleSpd);
+              const cEnd = depth === 0 ? (c.start + c.duration) : Math.min(parentStart + parentDur, cStart + c.duration / parentScaleSpd);
+              if (c.kind === 'precomp' && c.preCompId) {
+                const pc = c.preCompId === 'root' ? this._rootCompStash : (this.preComps || []).find((x) => x.id === c.preCompId);
+                if (pc && pc.clips) {
+                  const spd = Math.max(0.1, Math.min(8.0, c.speed || 1));
+                  visitClips(pc.clips, cStart, Math.max(0.01, cEnd - cStart), parentScaleSpd * spd, depth + 1);
+                }
+              } else if (c.kind === 'video') {
+                referencedIds.add(c.id);
+                const d = timeSec < cStart ? (cStart - timeSec) : (timeSec > cEnd ? (timeSec - cEnd) : 0);
+                const prev = minDistById.get(c.id);
+                if (prev === undefined || d < prev) minDistById.set(c.id, d);
+              }
+            }
+          };
+          visitClips(this.clips, 0, this.comp?.duration || 3600, 1, 0);
+
+          const candidates = [];
+          for (const [cid, el] of this.clipMediaEls.entries()) {
+            if (!el || el.tagName !== 'VIDEO') continue;
+            if (!referencedIds.has(cid)) {
+              candidates.push({ id: cid, el, dist: 1e9 });
+              continue;
+            }
+            const dist = minDistById.get(cid) ?? 1e6;
+            if (dist > 0.05) candidates.push({ id: cid, el, dist });
+          }
+          candidates.sort((a, b) => b.dist - a.dist);
+          for (const item of candidates) {
+            if (videoCount <= maxHot) break;
+            try {
+              item.el.pause();
+              item.el.removeAttribute('src');
+              item.el.load();
+              item.el._chiPrewarmed = false;
+              item.el._chiPreseekTarget = null;
+            } catch {}
+            const meta = this.clipSeekMeta?.get(item.id);
+            if (meta?.lastFrameCanvas) {
+              meta.lastFrameCanvas.width = 1;
+              meta.lastFrameCanvas.height = 1;
+              meta.lastFrameCanvas = null;
+            }
+            this.clipMediaEls.delete(item.id);
+            videoCount--;
+          }
         }
       }
-      return origSyncMedia(timeSec, playing, forceSeek);
+      return res;
     };
 
     // ------------------------------------------------------------------------
@@ -3060,6 +3124,7 @@
     // Mark frame hashes dirty & schedule clean ruler invalidation whenever scene mutates
     const origReqRender = tl.requestCompRender.bind(tl);
     tl.requestCompRender = function (...args) {
+      if (this._isExporting || this._isBgCachingRender) return;
       eng.hashesDirty = true;
       if (eng.bgRunning) eng.cancelBackgroundCache();
       if (!this.isPlaying) scheduleDebouncedHashRefresh();
@@ -3628,6 +3693,7 @@
         eng.hotBitmaps.clear();
         eng.renderedVoidHashes.clear();
         eng.hotOrder.length = 0;
+        eng.hotBytes = 0;
         eng.inFlightGet.clear();
         eng.rustMissTimers.clear();
         eng.hashesDirty = true;
