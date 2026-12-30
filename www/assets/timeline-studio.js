@@ -35,9 +35,17 @@
     { id: 'custom_pick', label: 'Custom Size...', w: 0, h: 0 },
     { id: '1080p', label: '1920 x 1080 (16:9)', w: 1920, h: 1080 },
     { id: '720p', label: '1280 x 720 (16:9)', w: 1280, h: 720 },
+    { id: '4k', label: '3840 x 2160 (4K)', w: 3840, h: 2160 },
+    { id: '4_3_1440', label: '1920 x 1440 (4:3)', w: 1920, h: 1440 },
+    { id: '4_3_1080', label: '1440 x 1080 (4:3)', w: 1440, h: 1080 },
+    { id: '4_3_960', label: '1280 x 960 (4:3)', w: 1280, h: 960 },
+    { id: '4_3_768', label: '1024 x 768 (4:3)', w: 1024, h: 768 },
+    { id: '4_3_480', label: '640 x 480 (4:3)', w: 640, h: 480 },
+    { id: '3_2', label: '1620 x 1080 (3:2)', w: 1620, h: 1080 },
+    { id: '4_5', label: '1080 x 1350 (4:5)', w: 1080, h: 1350 },
     { id: 'vertical', label: '1080 x 1920 (9:16)', w: 1080, h: 1920 },
     { id: 'square', label: '1080 x 1080 (1:1)', w: 1080, h: 1080 },
-    { id: '4k', label: '3840 x 2160 (4K)', w: 3840, h: 2160 },
+    { id: 'ultrawide', label: '2560 x 1080 (21:9)', w: 2560, h: 1080 },
   ];
 
   const CORE_EFFECTS = [
@@ -3113,10 +3121,17 @@
             <span>${tmCol ? '+' : '−'}</span>
           </div>
           <div class="tl-fx-sec-body ${tmCol ? 'collapsed' : ''}">
-            ${clip.kind === 'video' || clip.kind === 'audio' ? `
+            ${clip.kind === 'video' || clip.kind === 'audio' || clip.kind === 'precomp' ? `
               <div class="tl-prop-row">
                 <span class="tl-prop-lbl">Speed</span>
-                <label class="tl-prop-field"><input id="tl-p-spd" type="number" min="0.25" max="4" step="0.05" value="${clip.speed || 1}"><span>x</span></label>
+                <div class="tl-prop-pair">
+                  <label class="tl-prop-field"><input id="tl-p-spd" type="number" min="0.1" max="8" step="0.05" value="${+(clip.speed || 1).toFixed(2)}"><span>x</span></label>
+                  <button type="button" id="tl-p-rev" class="tl-btn ${clip.reversed ? 'active' : ''}" style="height:22px; padding:0 8px; font-size:10px;" title="Time-Reverse Layer (Ctrl+Alt+R)">${clip.reversed ? 'Reversed' : 'Reverse'}</button>
+                </div>
+              </div>
+              <div class="tl-prop-row">
+                <span class="tl-prop-lbl">Time Stretch</span>
+                <button type="button" id="tl-p-stretch" class="tl-btn" style="height:22px; padding:0 8px; font-size:10px;">Stretch...</button>
               </div>
             ` : ''}
             <div class="tl-prop-row">
@@ -3214,7 +3229,11 @@
         });
       }
 
-      bindNum('#tl-p-spd', (v) => { clip.speed = clamp(v, 0.25, 4); this.syncMediaElementsForTime(this.playhead, this.isPlaying); this.requestCompRender(); });
+      bindNum('#tl-p-spd', (v) => { clip.speed = clamp(v, 0.1, 8); this.chiEngine?.cancelBackgroundCache?.(); this.syncMediaElementsForTime(this.playhead, this.isPlaying, true); this.requestCompRender(); });
+      const revBtn = body.querySelector('#tl-p-rev');
+      if (revBtn) revBtn.onclick = () => { this.toggleTimeReverseSelected(); };
+      const strBtn = body.querySelector('#tl-p-stretch');
+      if (strBtn) strBtn.onclick = () => { this.openTimeStretchModal(clip); };
       bindNum('#tl-p-fi', (v) => { clip.fadeIn = Math.max(0, v); this.requestCompRender(); });
       bindNum('#tl-p-fo', (v) => { clip.fadeOut = Math.max(0, v); this.requestCompRender(); });
 
@@ -5027,17 +5046,36 @@
       }
     }
 
-    getMediaAudioBuffer(mediaOrId) {
+    getMediaAudioBuffer(mediaOrId, reversed = false) {
       const id = typeof mediaOrId === 'string' ? mediaOrId : mediaOrId?.id;
       if (!id) return null;
-      const buf = this.mediaAudioBuffers?.get(id);
-      if (buf && typeof buf.getChannelData === 'function' && buf.length > 0) return buf;
-      const med = (typeof mediaOrId === 'object' && mediaOrId) ? mediaOrId : this.mediaBin?.find((m) => m.id === id);
-      if (med?.audioBuffer && typeof med.audioBuffer.getChannelData === 'function' && med.audioBuffer.length > 0) {
-        this.mediaAudioBuffers.set(id, med.audioBuffer);
-        return med.audioBuffer;
+      let buf = this.mediaAudioBuffers?.get(id) || null;
+      if (!buf || typeof buf.getChannelData !== 'function' || buf.length === 0) {
+        const med = (typeof mediaOrId === 'object' && mediaOrId) ? mediaOrId : this.mediaBin?.find((m) => m.id === id);
+        if (med?.audioBuffer && typeof med.audioBuffer.getChannelData === 'function' && med.audioBuffer.length > 0) {
+          this.mediaAudioBuffers.set(id, med.audioBuffer);
+          buf = med.audioBuffer;
+        }
       }
-      return null;
+      if (!buf || !reversed) return buf;
+      if (!this._revAudioBuffers) this._revAudioBuffers = new Map();
+      const cached = this._revAudioBuffers.get(id);
+      if (cached && cached.length === buf.length && cached.sampleRate === buf.sampleRate) return cached;
+      try {
+        const ctx = this.ensureAudioContext?.() || this._audioCtx;
+        if (!ctx) return buf;
+        const rBuf = ctx.createBuffer(buf.numberOfChannels, buf.length, buf.sampleRate);
+        for (let ch = 0; ch < buf.numberOfChannels; ch++) {
+          const src = buf.getChannelData(ch);
+          const dst = rBuf.getChannelData(ch);
+          const len = src.length;
+          for (let i = 0; i < len; i++) dst[i] = src[len - 1 - i];
+        }
+        this._revAudioBuffers.set(id, rBuf);
+        return rBuf;
+      } catch {
+        return buf;
+      }
     }
 
     async decodeMediaAudioBuffer(item, file = null) {
@@ -6127,6 +6165,24 @@
 
       this.clips.splice(idx + 1, 0, right);
       this.ensureClipMediaElement(right);
+      // Warm fallback canvas & seek right half proactively so cutting never flashes black or stutters!
+      try {
+        const leftMeta = this.clipSeekMeta?.get(c.id);
+        if (leftMeta?.lastFrameCanvas) {
+          const copyCv = document.createElement('canvas');
+          copyCv.width = leftMeta.lastFrameCanvas.width;
+          copyCv.height = leftMeta.lastFrameCanvas.height;
+          copyCv.getContext('2d')?.drawImage(leftMeta.lastFrameCanvas, 0, 0);
+          const rm = this.clipSeekMeta.get(right.id) || { lastSeekMs: 0, lastFrameCanvas: null };
+          rm.lastFrameCanvas = copyCv;
+          this.clipSeekMeta.set(right.id, rm);
+        }
+        const rv = this.clipMediaEls?.get(right.id);
+        if (rv && rv.readyState >= 1) {
+          const rTarget = Math.max(0, Math.min((right.sourceDuration || 3600) - 0.04, right.trimIn || 0));
+          if (Math.abs(rv.currentTime - rTarget) > 0.04) rv.currentTime = rTarget;
+        }
+      } catch {}
       this.selectedClipIds = new Set([right.id]);
       return true;
     }
@@ -6158,17 +6214,146 @@
       for (const cid of [...this.selectedClipIds]) {
         const src = this.clips.find((c) => c.id === cid);
         if (!src) continue;
+        const srcTrkIdx = this.tracks.findIndex((t) => t.id === src.trackId);
+        const srcTrk = srcTrkIdx >= 0 ? this.tracks[srcTrkIdx] : null;
+        // True AE duplication: create a NEW layer/track directly above src at the exact same start time!
+        const newTrk = srcTrk
+          ? {
+              ...deepClone(srcTrk),
+              id: uid('trk'),
+              solo: false,
+            }
+          : {
+              id: uid('trk'),
+              name: src.name || 'Layer',
+              kind: src.kind === 'audio' ? 'audio' : (src.kind === 'adjustment' ? 'adjustment' : 'video'),
+              visible: true,
+              muted: false,
+              solo: false,
+              locked: false,
+            };
+        if (srcTrkIdx >= 0) this.tracks.splice(srcTrkIdx, 0, newTrk);
+        else this.tracks.unshift(newTrk);
+
         const clone = deepClone(src);
         clone.id = uid('clip');
-        clone.start = +(src.start + src.duration).toFixed(4);
+        clone.trackId = newTrk.id;
+        clone.start = src.start;
         this.clips.push(clone);
         this.ensureClipMediaElement(clone);
-        this.ensureCompFits(clone.start + clone.duration);
         newSel.add(clone.id);
       }
       this.selectedClipIds = newSel;
       this.renderAll();
       this.requestCompRender();
+    }
+
+    toggleTimeReverseSelected(targetClip = null) {
+      const targets = targetClip ? [targetClip] : this.clips.filter((c) => this.selectedClipIds.has(c.id));
+      const valid = targets.filter((c) => c && (c.kind === 'video' || c.kind === 'audio' || c.kind === 'precomp'));
+      if (!valid.length) return;
+      this.pushUndo();
+      for (const c of valid) c.reversed = !c.reversed;
+      this.chiEngine?.cancelBackgroundCache?.();
+      this.invalidatePrecompCache?.();
+      this.syncMediaElementsForTime(this.playhead, this.isPlaying, true);
+      this.renderInspector();
+      this.renderTracks();
+      this.requestCompRender();
+      this.showToast(valid[0].reversed ? 'Time-Reverse enabled' : 'Time-Reverse disabled');
+    }
+
+    reverseKeyframesSelected(targetClip = null) {
+      const targets = targetClip ? [targetClip] : this.clips.filter((c) => this.selectedClipIds.has(c.id));
+      if (!targets.length) return;
+      this.pushUndo();
+      let did = false;
+      for (const c of targets) {
+        if (!c.keyframes) continue;
+        for (const prop of Object.keys(c.keyframes)) {
+          const list = c.keyframes[prop];
+          if (!Array.isArray(list) || list.length < 2) continue;
+          const tMin = list[0].t;
+          const tMax = list[list.length - 1].t;
+          for (const k of list) {
+            k.t = +(tMin + (tMax - k.t)).toFixed(4);
+            if (Array.isArray(k.bezier) && k.bezier.length === 4) {
+              k.bezier = [+(1 - k.bezier[2]).toFixed(3), +(1 - k.bezier[3]).toFixed(3), +(1 - k.bezier[0]).toFixed(3), +(1 - k.bezier[1]).toFixed(3)];
+            }
+          }
+          list.sort((a, b) => a.t - b.t);
+          did = true;
+        }
+      }
+      if (!did) { this.undoStack.pop(); return; }
+      this.renderTracks();
+      this.requestCompRender();
+      this.showToast('Reversed keyframes');
+    }
+
+    openTimeStretchModal(clip) {
+      if (!clip) return;
+      document.getElementById('chi-time-stretch-bg')?.remove();
+      const bg = document.createElement('div');
+      bg.id = 'chi-time-stretch-bg';
+      bg.className = 'tl-modal-backdrop';
+      const curSpd = +(clip.speed || 1).toFixed(3);
+      const curPct = Math.round(curSpd * 100);
+      const curDur = +clip.duration.toFixed(3);
+      bg.innerHTML = `
+        <div class="tl-modal" style="width:320px;">
+          <div class="tl-modal-header"><span>Time Stretch</span><button type="button" class="tl-btn icon" id="cts-x">×</button></div>
+          <div class="tl-modal-body" style="display:flex; flex-direction:column; gap:10px;">
+            <div class="tl-prop-row">
+              <span class="tl-prop-lbl">Speed</span>
+              <label class="tl-prop-field"><input id="cts-spd" type="number" min="10" max="800" step="5" value="${curPct}"><span>%</span></label>
+            </div>
+            <div class="tl-prop-row">
+              <span class="tl-prop-lbl">Duration</span>
+              <label class="tl-prop-field"><input id="cts-dur" type="number" min="0.05" max="3600" step="0.1" value="${curDur}"><span>s</span></label>
+            </div>
+            <label class="tl-fx-check-row" style="font-size:11px;">
+              <span>Time-Reverse Layer</span>
+              <input id="cts-rev" type="checkbox" ${clip.reversed ? 'checked' : ''}>
+            </label>
+          </div>
+          <div class="tl-modal-footer">
+            <button type="button" class="tl-btn" id="cts-cancel">Cancel</button>
+            <button type="button" class="tl-btn primary" id="cts-ok">Apply</button>
+          </div>
+        </div>`;
+      document.body.appendChild(bg);
+      const spdInp = bg.querySelector('#cts-spd');
+      const durInp = bg.querySelector('#cts-dur');
+      const revInp = bg.querySelector('#cts-rev');
+      const baseSrcSpan = curDur * curSpd;
+      spdInp.oninput = () => {
+        const pct = clamp(parseFloat(spdInp.value) || 100, 10, 800);
+        durInp.value = String(+(baseSrcSpan / (pct / 100)).toFixed(3));
+      };
+      durInp.oninput = () => {
+        const d = Math.max(0.05, parseFloat(durInp.value) || curDur);
+        spdInp.value = String(Math.round(clamp((baseSrcSpan / d) * 100, 10, 800)));
+      };
+      const close = () => bg.remove();
+      bg.querySelector('#cts-x').onclick = close;
+      bg.querySelector('#cts-cancel').onclick = close;
+      bg.querySelector('#cts-ok').onclick = () => {
+        const newPct = clamp(parseFloat(spdInp.value) || 100, 10, 800);
+        const newSpd = +(newPct / 100).toFixed(3);
+        const newDur = Math.max(0.05, parseFloat(durInp.value) || +(baseSrcSpan / newSpd).toFixed(3));
+        this.pushUndo();
+        clip.speed = newSpd;
+        clip.duration = newDur;
+        clip.reversed = Boolean(revInp.checked);
+        this.chiEngine?.cancelBackgroundCache?.();
+        this.invalidatePrecompCache?.();
+        this.ensureCompFits(clip.start + clip.duration);
+        this.syncMediaElementsForTime(this.playhead, this.isPlaying, true);
+        this.renderAll();
+        this.requestCompRender();
+        close();
+      };
     }
 
     copySelected() {
@@ -6202,8 +6387,8 @@
         if (!c) continue;
         const trk = this.tracks.find((t) => t.id === c.trackId);
         if (trk && trk.locked) continue;
-        if (side === 'in') c.start = Math.max(0, +this.playhead.toFixed(4));
-        else c.start = Math.max(0, +(this.playhead - c.duration).toFixed(4));
+        if (side === 'in') c.start = +this.playhead.toFixed(4);
+        else c.start = +(this.playhead - c.duration).toFixed(4);
         this.ensureCompFits(c.start + c.duration);
       }
       this.renderTracks();
@@ -8007,6 +8192,10 @@
       this.layerCanvas.__drawH = 0;
       this.layerCanvas.__drawOffX = 0;
       this.layerCanvas.__drawOffY = 0;
+      this.layerCanvas.__contentX = 0;
+      this.layerCanvas.__contentY = 0;
+      this.layerCanvas.__contentW = 0;
+      this.layerCanvas.__contentH = 0;
       this.layerCanvas.__preserveBounds = false;
       if (this.layerCanvas.width !== w || this.layerCanvas.height !== h) {
         this.layerCanvas.width = w;
@@ -8032,7 +8221,13 @@
         const dw = sw * scale;
         const dh = sh * scale;
         ctx.fillStyle = col;
-        ctx.fillRect((w - dw) / 2, (h - dh) / 2, dw, dh);
+        const sx = (w - dw) / 2;
+        const sy = (h - dh) / 2;
+        ctx.fillRect(sx, sy, dw, dh);
+        this.layerCanvas.__contentX = Math.max(0, sx);
+        this.layerCanvas.__contentY = Math.max(0, sy);
+        this.layerCanvas.__contentW = Math.min(w, dw);
+        this.layerCanvas.__contentH = Math.min(h, dh);
         return this.layerCanvas;
       }
 
@@ -8085,7 +8280,13 @@
       const fit = Math.min(w / sw, h / sh);
       const dw = sw * fit;
       const dh = sh * fit;
-      ctx.drawImage(srcEl, (w - dw) / 2, (h - dh) / 2, dw, dh);
+      const dx = (w - dw) / 2;
+      const dy = (h - dh) / 2;
+      ctx.drawImage(srcEl, dx, dy, dw, dh);
+      this.layerCanvas.__contentX = Math.max(0, dx);
+      this.layerCanvas.__contentY = Math.max(0, dy);
+      this.layerCanvas.__contentW = Math.min(w, dw);
+      this.layerCanvas.__contentH = Math.min(h, dh);
       return this.layerCanvas;
     }
 
@@ -8325,11 +8526,11 @@
               continue;
             }
             if (clip.kind !== 'video' && clip.kind !== 'audio') continue;
-            const buf = this.getMediaAudioBuffer(clip.mediaId);
+            const clipRate = clamp(clip.speed || 1, 0.1, 8.0);
+            const buf = this.getMediaAudioBuffer(clip.mediaId, Boolean(clip.reversed));
             if (!buf) continue;
 
-            const clipRate = clamp(clip.speed || 1, 0.25, 4.0);
-            const totalRate = clamp(clipRate * parentSpeed * speed, 0.25, 4.0);
+            const totalRate = clamp(clipRate * parentSpeed * speed, 0.1, 8.0);
             const absStart = rootWinStart + (clip.start - localOffset) / parentSpeed;
             const absEnd = Math.min(rootWinEnd, absStart + clip.duration / parentSpeed);
             if (absEnd <= startCompT + 0.002) continue;
@@ -8337,7 +8538,10 @@
             const playFromRoot = Math.max(startCompT, absStart);
             const delaySec = Math.max(0, (playFromRoot - startCompT) / speed);
             const localTAtStart = (playFromRoot - absStart) * parentSpeed;
-            const bufOffset = Math.max(0, (clip.trimIn || 0) + localTAtStart * clipRate);
+            const srcEnd = Math.min(buf.duration, (clip.trimIn || 0) + clip.duration * clipRate);
+            const bufOffset = clip.reversed
+              ? Math.max(0, buf.duration - srcEnd + localTAtStart * clipRate)
+              : Math.max(0, (clip.trimIn || 0) + localTAtStart * clipRate);
             if (bufOffset >= buf.duration - 0.01) continue;
 
             const remainLocal = Math.max(0, (absEnd - playFromRoot) * parentSpeed);
@@ -8444,8 +8648,14 @@
               ? this._rootCompStash
               : (this.preComps || []).find((x) => x.id === clip.preCompId);
             if (pc) {
-              const spd = clamp(clip.speed || 1, 0.25, 4.0);
-              const nt = clamp((clip.trimIn || 0) + (tSec - clip.start) * spd, 0, Math.max(0.01, pc.comp?.duration || 3600));
+              const spd = clamp(clip.speed || 1, 0.1, 8.0);
+              const localT = clamp(tSec - clip.start, 0, clip.duration);
+              const rawNt = (clip.timeRemapEnabled && clip.keyframes?.timeRemap?.length > 0 && typeof this.evalClipKeyframedValue === 'function')
+                ? this.evalClipKeyframedValue(clip, 'timeRemap', localT, localT)
+                : (clip.reversed
+                  ? ((clip.trimIn || 0) + Math.max(0, clip.duration - localT) * spd)
+                  : ((clip.trimIn || 0) + localT * spd));
+              const nt = clamp(rawNt, 0, Math.max(0.01, pc.comp?.duration || 3600));
               syncList(pc.clips, pc.tracks, pcInRange ? nt : -1, depth + 1);
             }
             continue;
@@ -8473,12 +8683,18 @@
           const effT = (playing && this.shuttleSpeed > 0)
             ? tSec
             : (typeof this.getPosterizedTimeForClip === 'function' ? this.getPosterizedTimeForClip(clip, tSec) : tSec);
-          const speed = clamp(clip.speed || 1, 0.25, 4.0);
+          const speed = clamp(clip.speed || 1, 0.1, 8.0);
           const localT = clamp(effT - clip.start, 0, clip.duration);
-          const targetSrcTime = clamp(clip.trimIn + localT * speed, 0, Math.max(0, (clip.sourceDuration || 100) - 0.02));
+          const maxSrcDur = Math.max(0.05, clip.sourceDuration || (el.duration > 0 && Number.isFinite(el.duration) ? el.duration : 100));
+          const rawTargetSrcTime = clip.freezeFrame
+            ? (clip.freezeTime ?? clip.trimIn ?? 0)
+            : clip.reversed
+              ? ((clip.trimIn || 0) + Math.max(0, clip.duration - localT) * speed)
+              : ((clip.trimIn || 0) + localT * speed);
+          const targetSrcTime = clamp(rawTargetSrcTime, 0, Math.max(0, maxSrcDur - 0.02));
 
-          if (webAudioOwned) {
-            // Video element stays permanently muted -> zero Chromium WASAPI spinup freeze on Spacebar!
+          if (webAudioOwned || clip.reversed) {
+            // Reversed video plays via exact frame seeking + Web Audio reversed buffer (HTML5 <video> cannot play negative rate)
             if (!el.muted) el.muted = true;
           } else {
             const vol = this.computeClipAudioGain(clip, tracksArr, localT);
@@ -8488,14 +8704,14 @@
 
           const paceMul = (playing && this.shuttleSpeed > 0 && this._cachePaceScale && this._cachePaceScale < 0.98)
             ? this._cachePaceScale : 1.0;
-          const targetRate = clamp(Math.abs(this.shuttleSpeed) * speed * paceMul, 0.25, 4.0);
+          const targetRate = clamp(Math.abs(this.shuttleSpeed) * speed * paceMul, 0.1, 8.0);
           if (Math.abs(el.playbackRate - targetRate) > 0.04) {
             try { el.playbackRate = targetRate; } catch {}
           }
 
-          if (playing && this.shuttleSpeed > 0) {
+          if (playing && this.shuttleSpeed > 0 && !clip.reversed) {
             const drift = Math.abs(el.currentTime - targetSrcTime);
-            const needSeek = el.ended || (forceSeek && drift > 0.14) || (drift > 0.45 && nowMs - meta.lastSeekMs > 1200 && !el.seeking);
+            const needSeek = el.ended || (forceSeek && drift > 0.05) || (drift > 0.22 && nowMs - meta.lastSeekMs > 450 && !el.seeking);
             if (needSeek) {
               try {
                 el.currentTime = targetSrcTime;
@@ -8774,8 +8990,11 @@
             // The instant playback hits cached (green) frames, it switches seamlessly to locked real-time 1x + audio!
             const hasHeavy = eng && eng.hasHeavyEffectsAt(this.playhead);
             const curCached = !eng || eng.isFrameCached(curFrame);
-            // Only trigger AE sequential cache pass on a genuine stretch of 3+ uncached heavy frames (never kill audio on a 1-2 frame gap!)
-            const stretchUncached = !curCached && (this._aeCachingPass || (!eng.isFrameCached(curFrame + 1) && !eng.isFrameCached(curFrame + 2)));
+            // Trigger AE sequential cache pass on a stretch of 3+ uncached heavy frames OR a 2-frame uncached tail right before a void gap!
+            const f1Void = Boolean(eng && eng.isFrameVoid?.(curFrame + 1));
+            const f2Void = Boolean(eng && eng.isFrameVoid?.(curFrame + 2));
+            const tailUncached = !curCached && !eng?.isFrameVoid?.(curFrame) && (f1Void || (!eng.isFrameCached(curFrame + 1) && f2Void));
+            const stretchUncached = !curCached && (this._aeCachingPass || tailUncached || (!eng.isFrameCached(curFrame + 1) && !eng.isFrameCached(curFrame + 2)));
             const useAeSequential = (
               Math.abs(this.shuttleSpeed - 1) < 0.001 &&
               eng &&
@@ -8862,8 +9081,19 @@
             // hold cleanly for 1 tick and step strictly frame-by-frame so 100% of frames cache into a solid green bar.
             // The instant playback hits cached (green) frames, pacing releases to locked 1.0x real-time!
             const wantNextF = Math.floor(next * fps + 1e-4);
-            const wantCached = !eng || !this.chiGraphics?.cacheEnabled || eng.isFrameCached(wantNextF);
-            const hasFxHere = Boolean(eng && eng.hasAnyEffectOrCompositeAt(next));
+            let wantCached = !eng || !this.chiGraphics?.cacheEnabled || eng.isFrameCached(wantNextF);
+            let firstUncachedF = wantCached ? -1 : wantNextF;
+            if (eng && this.chiGraphics?.cacheEnabled && this._lastRenderedPlayFrame >= 0 && wantNextF > this._lastRenderedPlayFrame + 1 && (wantNextF - this._lastRenderedPlayFrame) <= 4) {
+              for (let sf = this._lastRenderedPlayFrame + 1; sf < wantNextF; sf++) {
+                if (!eng.isFrameCached(sf)) {
+                  firstUncachedF = sf;
+                  wantCached = false;
+                  break;
+                }
+              }
+            }
+            const evalCheckT = firstUncachedF >= 0 ? (firstUncachedF / fps) : next;
+            const hasFxHere = Boolean(eng && eng.hasAnyEffectOrCompositeAt(evalCheckT));
             if (Math.abs(this.shuttleSpeed - 1) < 0.001 && !wantCached && hasFxHere && this.chiGraphics?.cacheEnabled) {
               if (eng.isCachePressured && eng.isCachePressured()) {
                 // Hold playhead briefly so NVENC/Rust queue drains without dropping a single frame!
@@ -8872,7 +9102,11 @@
                 this.rafId = requestAnimationFrame(tick);
                 return;
               }
-              if (this._lastRenderedPlayFrame >= 0 && wantNextF > this._lastRenderedPlayFrame + 1) {
+              if (this._lastRenderedPlayFrame >= 0 && firstUncachedF >= 0 && wantNextF > firstUncachedF) {
+                next = firstUncachedF / fps;
+                this._cachePaceScale = eng.getCacheTargetRate ? eng.getCacheTargetRate() : 0.85;
+                this.anchorPlayClock(next);
+              } else if (this._lastRenderedPlayFrame >= 0 && wantNextF > this._lastRenderedPlayFrame + 1) {
                 // Step strictly frame-by-frame (never skip an uncached frame during Pass 1 caching!)
                 next = (this._lastRenderedPlayFrame + 1) / fps;
                 this._cachePaceScale = eng.getCacheTargetRate ? eng.getCacheTargetRate() : 0.85;
@@ -9636,13 +9870,14 @@
       const barCount = clamp(Math.floor(cWidth / 2.6), 24, 420);
       const baseVol = this.getPropBaseValue(clip, 'volume');
       const srcDur = Math.max(0.1, media?.duration || clip.sourceDuration || clip.duration);
-      const speed = clip.speed || 1;
+      const speed = clamp(clip.speed || 1, 0.1, 8.0);
       const bars = [];
       const envPts = [];
       for (let i = 0; i < barCount; i++) {
         const frac = i / Math.max(1, barCount - 1);
         const lt = frac * clip.duration;
-        const srcFrac = clamp((clip.trimIn + lt * speed) / srcDur, 0, 0.999);
+        const srcLt = clip.reversed ? Math.max(0, clip.duration - lt) : lt;
+        const srcFrac = clamp((clip.trimIn + srcLt * speed) / srcDur, 0, 0.999);
         const rawPk = peaks ? (peaks[Math.floor(srcFrac * peaks.length)] || 0) : 0;
         let volPct = clamp(evalKeyframed(baseVol, kfList, lt), 0, 200);
         if (clip.fadeIn > 0.005 && lt < clip.fadeIn) volPct *= clamp(lt / clip.fadeIn, 0, 1);
@@ -9661,7 +9896,7 @@
         }
       }
       return `
-        <svg class="chi-audio-wave-svg" style="left:${cLeft}px; width:${cWidth}px; height:${svgH}px;" viewBox="0 0 ${cWidth.toFixed(1)} ${svgH}" preserveAspectRatio="none">
+        <svg class="chi-audio-wave-svg" style="left:${Math.max(0, cLeft)}px; width:${Math.max(12, cWidth + Math.min(0, cLeft))}px; height:${svgH}px;" viewBox="0 0 ${cWidth.toFixed(1)} ${svgH}" preserveAspectRatio="none">
           <line x1="0" y1="${midY.toFixed(1)}" x2="${cWidth.toFixed(1)}" y2="${midY.toFixed(1)}" stroke="rgba(63,209,138,0.28)" stroke-width="1"/>
           ${bars.length > 0 ? `<path d="${bars.join(' ')}" stroke="rgba(63,209,138,0.78)" stroke-width="1.5" stroke-linecap="round"/>` : ''}
           <polyline points="${envPts.join(' ')}" fill="none" stroke="rgba(242,185,73,0.92)" stroke-width="1.5"/>
@@ -9819,7 +10054,10 @@
         } else {
           const numVal = Number(curVal ?? 0);
           const dispVal = Number.isInteger(spec.step || 1) ? Math.round(numVal) : +numVal.toFixed(2);
-          editorHtml = `<input type="number" class="tl-sub-val" data-sub-clip="${escapeHtml(clip.id)}" data-sub-prop="${escapeHtml(spec.prop)}" step="${spec.step ?? 1}" ${spec.min !== undefined ? `min="${spec.min}"` : ''} ${spec.max !== undefined ? `max="${spec.max}"` : ''} value="${dispVal}" title="Click to type · Drag left/right to scrub">`;
+          const dbLbl = spec.isAudioWave
+            ? `<span style="font-size:9px; font-family:'Geist Mono',monospace; color:${numVal > 100 ? '#f87171' : 'var(--tl-text-dim)'}; min-width:36px; text-align:right; margin-right:3px;" title="${Math.round(numVal)}% linear gain">${numVal <= 0.1 ? '-∞dB' : `${(20 * Math.log10(numVal / 100) >= 0 ? '+' : '')}${(20 * Math.log10(numVal / 100)).toFixed(1)}dB`}</span>`
+            : '';
+          editorHtml = `${dbLbl}<input type="number" class="tl-sub-val" data-sub-clip="${escapeHtml(clip.id)}" data-sub-prop="${escapeHtml(spec.prop)}" step="${spec.step ?? 1}" ${spec.min !== undefined ? `min="${spec.min}"` : ''} ${spec.max !== undefined ? `max="${spec.max}"` : ''} value="${dispVal}" title="Click to type · Drag left/right to scrub">`;
         }
 
         const kfsHtml = kfList.map((k) => {
@@ -9963,12 +10201,16 @@
         const chipKind = primaryClip ? primaryClip.kind : trk.kind;
 
         const clipsHtml = trkClips.map((c) => {
-          const left = c.start * this.pxPerSec;
-          const width = Math.max(8, c.duration * this.pxPerSec);
+          const rawLeft = c.start * this.pxPerSec;
+          const rawWidth = Math.max(8, c.duration * this.pxPerSec);
+          const clipNeg = rawLeft < 0;
+          const left = Math.max(0, rawLeft);
+          const width = Math.max(10, rawLeft + rawWidth - left);
           const sel = this.selectedClipIds.has(c.id) ? 'selected' : '';
+          const badges = `${c.reversed ? '◀ ' : ''}${(c.speed && Math.abs(c.speed - 1) > 0.01) ? `${+(c.speed).toFixed(2)}× ` : ''}`;
 
           return `
-            <div class="tl-clip kind-${c.kind} ${sel}" data-clip-id="${c.id}" style="left:${left}px; width:${width}px;" title="${escapeHtml(c.name)}">
+            <div class="tl-clip kind-${c.kind} ${sel}" data-clip-id="${c.id}" style="left:${left}px; width:${width}px;${clipNeg ? ' border-left-style:dashed;' : ''}" title="${escapeHtml(`${badges}${c.name}`)}">
               <div class="tl-trim-handle left" data-trim="left" data-clip-id="${c.id}"></div>
               <div class="tl-trim-handle right" data-trim="right" data-clip-id="${c.id}"></div>
             </div>
@@ -12167,6 +12409,17 @@
           if (trk && trk.locked) return;
 
           const trimSide = e.target.dataset?.trim || null;
+          // Reliable Pre-Comp double-click detection (survives DOM re-render on click 1!)
+          if (!trimSide && !e.shiftKey && !e.ctrlKey && !e.metaKey && clip.kind === 'precomp' && clip.preCompId && typeof this.switchActiveComp === 'function') {
+            const nowClick = performance.now();
+            const prev = this._lastPrecompClick;
+            if (prev && prev.cid === cid && (nowClick - prev.ts) < 380) {
+              this._lastPrecompClick = null;
+              this.switchActiveComp(clip.preCompId);
+              return;
+            }
+            this._lastPrecompClick = { cid, ts: nowClick };
+          }
           this.pushUndo();
           const sc = document.getElementById('tl-tracks-scroll');
           this._lastPointerClientX = e.clientX;
@@ -12212,7 +12465,7 @@
       let snappedAt = null;
 
       if (d.mode === 'move') {
-        const rawStart = Math.max(0, d.origStart + dxSec);
+        const rawStart = d.origStart + dxSec;
         const snapStart = this.computeSnap(rawStart, clip.id);
         const snapEnd = this.computeSnap(rawStart + clip.duration, clip.id);
 
@@ -12220,7 +12473,7 @@
           clip.start = snapStart.time;
           snappedAt = snapStart.time;
         } else if (snapEnd.snapped) {
-          clip.start = Math.max(0, snapEnd.time - clip.duration);
+          clip.start = snapEnd.time - clip.duration;
           snappedAt = snapEnd.time;
         } else {
           clip.start = rawStart;
@@ -12246,8 +12499,8 @@
         clip.duration = clamp(snap.time - d.origStart, 0.1, maxDur);
         if (snap.snapped) snappedAt = snap.time;
       } else if (d.mode === 'trim-left') {
-        const speed = clip.speed || 1;
-        const minStart = Math.max(0, d.origStart - d.origTrimIn / speed);
+        const speed = clamp(clip.speed || 1, 0.1, 8.0);
+        const minStart = d.origStart - d.origTrimIn / speed;
         const maxStart = d.origStart + d.origDuration - 0.1;
         const rawStart = clamp(d.origStart + dxSec, minStart, maxStart);
         const snap = this.computeSnap(rawStart, clip.id);
@@ -12281,6 +12534,7 @@
       if (d && !d.moved) {
         this.undoStack.pop();
         this.updateUndoButtons();
+        return; // Keep clip DOM alive so native double-click fires cleanly!
       }
       this.renderTracks();
       this.renderInspector();
@@ -12484,6 +12738,17 @@
             if (!tMed || tMed.hasAudio !== false) {
               items.push({ label: 'Separate Audio', action: () => this.separateAudioFromClip(targetClip) });
             }
+          }
+          if (targetClip.kind === 'video' || targetClip.kind === 'audio' || targetClip.kind === 'precomp') {
+            items.push({
+              label: 'Time',
+              submenu: [
+                { label: targetClip.reversed ? 'Disable Time-Reverse' : 'Time-Reverse Layer', hint: 'Ctrl+Alt+R', action: () => { ensureTargetSelected(); this.toggleTimeReverseSelected(targetClip); } },
+                { label: 'Time Stretch...', action: () => { ensureTargetSelected(); this.openTimeStretchModal(targetClip); } },
+                { label: 'Reverse Keyframes', action: () => { ensureTargetSelected(); this.reverseKeyframesSelected(targetClip); } },
+                { label: targetClip.freezeFrame ? 'Unfreeze Frame' : 'Freeze Frame', action: () => { ensureTargetSelected(); this.pushUndo(); targetClip.freezeFrame = !targetClip.freezeFrame; targetClip.freezeTime = +(clamp(this.playhead - targetClip.start, 0, targetClip.duration) * (targetClip.speed || 1) + (targetClip.trimIn || 0)).toFixed(3); this.requestCompRender(); this.renderTracks(); } },
+              ],
+            });
           }
           items.push({ label: 'Split', hint: 'Ctrl+Shift+D', action: () => { ensureTargetSelected(); this.splitSelectedAtPlayhead(); } });
           items.push({ label: 'Duplicate', hint: 'Ctrl+D', action: () => { ensureTargetSelected(); this.duplicateSelected(); } });
@@ -12791,6 +13056,7 @@
         if (tag === 'SELECT') return;
 
         // Adobe After Effects / Premiere Pro Mod-Key Shortcuts
+        if (mod && e.altKey && key === 'r') { e.preventDefault(); this.toggleTimeReverseSelected(); return; }
         if (mod && e.shiftKey && key === 'd') { e.preventDefault(); this.splitSelectedAtPlayhead(); }
         else if (mod && key === 'k') { e.preventDefault(); this.openCompSettingsModal(); }
         else if (mod && key === 'd') { e.preventDefault(); this.duplicateSelected(); }

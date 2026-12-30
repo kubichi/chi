@@ -16,9 +16,10 @@
     msaaSamples: 4,               // 4 | 2 | 0
     motionBlurSamples: 8,         // 16 | 8 | 4
     ramCacheMb: 8192,             // Default 8 GB (8192 MB)
-    diskCacheMb: 8192,            // 1024 .. 32768 MB
+    diskCacheMb: 8192,            // Default 8 GB (user-configurable up to 4 TB)
     cacheDir: '',                 // Empty = default %LOCALAPPDATA%\chi\frames
     cacheEnabled: true,
+    hwCacheCodec: false,          // Default OFF: safe Rust LZ4 RAM+Disk avoids Electron 33 NVENC/WebGPU GPU crash
     backgroundPrerender: true,
     maxHotVideoDecoders: 10,
   };
@@ -27,12 +28,27 @@
     try {
       const saved = JSON.parse(localStorage.getItem(GFX_STORAGE_KEY) || '{}');
       const cfg = Object.assign({}, DEFAULT_GRAPHICS, saved);
+      let dirty = false;
       // One-time upgrade from legacy 2 GB default to new 8 GB default unless user customized RAM
       if (!saved._ramDefaultV2 && (!saved.ramCacheMb || saved.ramCacheMb === 2048)) {
         cfg.ramCacheMb = 8192;
         cfg._ramDefaultV2 = true;
-        saveGraphicsConfig(cfg);
+        dirty = true;
       }
+      // Respect user-selected disk cache size; reset only the temporary v2 50 GB default back to 8 GB
+      if (!saved._diskDefaultV3 && saved._diskDefaultV2 && saved.diskCacheMb === 51200) {
+        cfg.diskCacheMb = 8192;
+        cfg._diskDefaultV3 = true;
+        dirty = true;
+      } else if (!saved._diskDefaultV3) {
+        cfg._diskDefaultV3 = true;
+        dirty = true;
+      }
+      if (saved.hwCacheCodec === undefined) {
+        cfg.hwCacheCodec = false;
+        dirty = true;
+      }
+      if (dirty) saveGraphicsConfig(cfg);
       return cfg;
     } catch {
       return Object.assign({}, DEFAULT_GRAPHICS);
@@ -608,13 +624,11 @@
     hashInt((tr.flipH ? 1 : 0) | (tr.flipV ? 2 : 0) | (c.separateScale ? 4 : 0));
   }
 
-  function computeFrameHashInfo(tl, frameIdx, exactTimeSec = null) {
-    const fps = Math.max(1, tl.comp.fps || 30);
-    // CRITICAL: Always quantize to exact frame boundary (frameIdx / fps) during playback & caching so
-    // renderAndCacheFrameSync, rebuildFrameHashes, isFrameCached, and renderFrameAt produce 100% IDENTICAL hashes!
-    const useExact = !tl.isPlaying && exactTimeSec !== null && Number.isFinite(exactTimeSec)
-      && Math.abs(exactTimeSec - (frameIdx / fps)) > 0.002;
-    const timeSec = useExact ? exactTimeSec : (frameIdx / fps);
+    function computeFrameHashInfo(tl, frameIdx, exactTimeSec = null) {
+      const fps = Math.max(1, tl.comp.fps || 30);
+      // Always quantize to exact frame boundary (frameIdx / fps) so renderFrameAt, renderAndCacheFrameSync,
+      // rebuildFrameHashes, and isFrameCached produce 100% IDENTICAL hashes (zero unclosable cut/scrub gaps!).
+      const timeSec = frameIdx / fps;
     hashReset();
     hashInt(tl.comp.width | 0);
     hashInt(tl.comp.height | 0);
@@ -676,21 +690,27 @@
       }
 
       if (c.kind === 'video') {
-        const speed = c.speed || 1;
-        const srcT = c.freezeFrame
+        const speed = Math.max(0.1, Math.min(8.0, c.speed || 1));
+        const maxSrc = Math.max(0.05, c.sourceDuration || 3600);
+        const rawSrcT = c.freezeFrame
           ? (c.freezeTime ?? c.trimIn ?? 0)
-          : (c.reversed ? Math.max(0, (c.trimIn || 0) + (c.duration - lt) * speed) : ((c.trimIn || 0) + lt * speed));
+          : (c.reversed ? Math.max(0, (c.trimIn || 0) + Math.max(0, c.duration - lt) * speed) : ((c.trimIn || 0) + lt * speed));
+        const srcT = Math.max(0, Math.min(maxSrc - 0.02, rawSrcT));
         hashInt(Math.round(srcT * fps));
+        hashInt(c.reversed ? 1 : 0);
       } else if (c.kind === 'precomp' && c.preCompId) {
         const pc = c.preCompId === 'root' ? tl._rootCompStash : (tl.preComps || []).find((x) => x.id === c.preCompId);
         const pcComp = pc?.comp || tl.comp || {};
-        const speed = c.speed || 1;
+        const speed = Math.max(0.1, Math.min(8.0, c.speed || 1));
         let nestedT = (c.timeRemapEnabled && c.keyframes?.timeRemap?.length > 0)
           ? evalQuickKf(lt, c.keyframes.timeRemap, lt)
-          : ((c.trimIn || 0) + lt * speed);
+          : (c.reversed
+            ? ((c.trimIn || 0) + Math.max(0, c.duration - lt) * speed)
+            : ((c.trimIn || 0) + lt * speed));
         nestedT = Math.max(0, Math.min(Math.max(0.01, pcComp.duration || 3600), nestedT));
         const pcFps = Math.max(1, pcComp.fps || fps);
         hashStr(c.preCompId);
+        hashInt(c.reversed ? 1 : 0);
         hashInt(pc?._rev || 0);
         hashInt((pcComp.preserveFpsWhenNested ? 1 : 0) | (pcComp.preserveResWhenNested ? 2 : 0));
         hashInt(Math.max(0, Math.floor(nestedT * pcFps + 1e-4)));
@@ -892,9 +912,11 @@
     }
 
     // ------------------------------------------------------------------------
-    // A) Connect to Native Rust chi-engine.exe & Push Config
+    // A) Connect to Native Rust chi-engine.exe & Push Config (auto-retries until ready!)
     // ------------------------------------------------------------------------
+    let _engineRetryTimer = null;
     async function connectRustEngine() {
+      if (eng.connected && eng.url) return true;
       try {
         const sys = await fetch('/api/system').then((r) => r.json());
         if (sys && sys.totalRamGb) {
@@ -907,14 +929,24 @@
           if (h && h.ok) {
             eng.connected = true;
             eng.health = h;
+            if (_engineRetryTimer) { clearTimeout(_engineRetryTimer); _engineRetryTimer = null; }
             await syncEngineConfig();
             refreshRulerCacheTiers();
+            return true;
           }
         }
       } catch {
         eng.connected = false;
       }
+      if (!_engineRetryTimer) {
+        _engineRetryTimer = setTimeout(() => {
+          _engineRetryTimer = null;
+          connectRustEngine();
+        }, 750);
+      }
+      return false;
     }
+    eng.ensureConnected = connectRustEngine;
 
     async function syncEngineConfig() {
       const cfg = tl.chiGraphics;
@@ -1094,7 +1126,16 @@
           if (msg.op === 'putDone') {
             eng.workerPutPending = Math.max(0, eng.workerPutPending - 1);
             eng.pendingUploadHashes.delete(msg.hashHex);
-            if (msg.ok) eng.uploadedHashes.add(msg.hashHex);
+            if (msg.ok) {
+              eng.uploadedHashes.add(msg.hashHex);
+              for (let f = 0; f < eng.frameHashes.length; f++) {
+                if (eng.frameHashes[f] === msg.hashHex && eng.frameActive[f]) eng.frameTiers[f] = 2;
+              }
+            } else if (!eng.hotBitmaps.has(msg.hashHex)) {
+              for (let f = 0; f < eng.frameHashes.length; f++) {
+                if (eng.frameHashes[f] === msg.hashHex) eng.frameTiers[f] = 0;
+              }
+            }
             return;
           }
           if (msg.op === 'getMiss') {
@@ -1139,9 +1180,9 @@
         return false;
       }
       const w = ensureCacheWorker();
-      // Byte-budgeted worker queue cap (~96 MB max in-flight: max 2 frames @ 4K, 10 @ 1080p -> ZERO 4K OOM crashes!)
+      // Byte-budgeted worker queue cap (~160 MB max in-flight: prevents silent drops on multi-frame bursts!)
       const frameBytes = Math.max(1, (bmp.width || 640) * (bmp.height || 360) * 4);
-      const maxWorkerPending = Math.max(2, Math.min(20, Math.floor((96 * 1024 * 1024) / frameBytes)));
+      const maxWorkerPending = Math.max(3, Math.min(28, Math.floor((160 * 1024 * 1024) / frameBytes)));
       if (!w || eng.workerPutPending >= maxWorkerPending) {
         if (takeOwnership) { try { bmp.close(); } catch {} }
         eng.pendingUploadHashes.delete(hashHex);
@@ -1179,8 +1220,9 @@
 
     function getDynamicHotMax(w, h) {
       const frameBytes = Math.max(1, (w || 640) * (h || 360) * 4);
-      // VRAM-safe GPU ImageBitmap ring (~128 MB: ~3-4 frames @ 4K, ~15 frames @ 1080p — prevents Chromium -36861 OOM!)
-      return Math.max(3, Math.min(eng.HOT_MAX, Math.floor((128 * 1024 * 1024) / frameBytes)));
+      // VRAM-safe GPU ImageBitmap ring (~256 MB: ~7-8 frames @ 4K, ~30 frames @ 1080p!)
+      const maxRingMb = Math.max(160, Math.min(320, Math.round((tl.chiGraphics?.ramCacheMb || 8192) * 0.035)));
+      return Math.max(4, Math.min(Math.max(eng.HOT_MAX || 32, 40), Math.floor((maxRingMb * 1024 * 1024) / frameBytes)));
     }
 
     // ------------------------------------------------------------------------
@@ -1292,6 +1334,7 @@
               drainHwPuts();
             },
             error: () => {
+              hw.ok = false; // Auto-disable experimental NVENC path after any error to prevent GPU process crash!
               try { hw.encoder?.close(); } catch {}
               hw.encoder = null;
               for (const info of hw.encPending.values()) eng.pendingUploadHashes.delete(info.hashHex);
@@ -1359,6 +1402,7 @@
               });
             },
             error: () => {
+              hw.ok = false;
               hw.decoder = null;
               for (const info of hw.decPending.values()) eng.inFlightGet.delete(info.hashHex);
               hw.decPending.clear();
@@ -1382,7 +1426,7 @@
       }
 
       hw.canUse = function (canvas) {
-        if (!hw.ok || !eng.connected || !eng.url || !canvas) return false;
+        if (!hw.ok || !tl.chiGraphics?.hwCacheCodec || !eng.connected || !eng.url || !canvas) return false;
         if (tl.showTransparencyGrid) return false; // Preserve alpha via RGBA Worker when transparency grid is active
         return canvas.width >= 32 && canvas.height >= 32 && (canvas.width % 2 === 0) && (canvas.height % 2 === 0);
       };
@@ -1579,53 +1623,49 @@
       }
     }
 
-    // Zero-stall GPU capture + Hardware WebCodecs NVENC -> Rust 8GB RAM Cache persistence!
+    // Reliable GPU capture -> hot ring + Rust LZ4 RAM/Persistent Disk Cache (ZERO fake green bars!)
     function cacheRenderedFrame(hashHex, canvas, frameIdx, uploadToRustNow = false) {
       if (!tl.chiGraphics.cacheEnabled) return;
       const w = canvas.width, h = canvas.height;
       if (w < 16 || h < 16) return;
       const total = ensureFrameArrays();
-      let tierChanged = false;
-
       if (frameIdx >= 0 && frameIdx < total) {
-        tierChanged = eng.frameTiers[frameIdx] !== 2;
         eng.frameHashes[frameIdx] = hashHex;
         eng.frameActive[frameIdx] = 1;
-        eng.frameTiers[frameIdx] = 2;
       }
 
-      // FAST HARDWARE PATH: Zero-copy VideoFrame -> RTX NVENC (~0.3ms main thread, ~450KB @ 4K!) -> Rust 8GB RAM!
+      // Optional experimental hardware WebCodecs NVENC path (default OFF for Electron 33 GPU crash safety)
       let encodedByHw = false;
       if (eng.hwCodec && eng.hwCodec.canUse(canvas)) {
         encodedByHw = eng.hwCodec.encodeFrame(hashHex, canvas);
       }
 
-      if (!encodedByHw && uploadToRustNow && eng.connected && !eng.uploadedHashes.has(hashHex)) {
-        eng.pendingUploadHashes.add(hashHex);
-      }
-
-      if (typeof createImageBitmap === 'function' && (eng.bitmapCapturePending || 0) < 2) {
+      const frameBytes = Math.max(1, w * h * 4);
+      const maxBmpPending = Math.max(4, Math.min(12, Math.floor((64 * 1024 * 1024) / frameBytes)));
+      if (typeof createImageBitmap === 'function' && (eng.bitmapCapturePending || 0) < maxBmpPending) {
         eng.bitmapCapturePending = (eng.bitmapCapturePending || 0) + 1;
         createImageBitmap(canvas).then((bmp) => {
           eng.bitmapCapturePending = Math.max(0, (eng.bitmapCapturePending || 1) - 1);
           storeHotBitmap(hashHex, bmp, false);
-          if (!encodedByHw && uploadToRustNow && eng.connected && !eng.uploadedHashes.has(hashHex)) {
-            uploadBitmapToRustIdle(hashHex, bmp, true);
+          // Mark green ONLY AFTER the bitmap is genuinely stored in the hot GPU ring!
+          let tierChanged = false;
+          if (frameIdx >= 0 && frameIdx < eng.frameTiers.length && eng.frameHashes[frameIdx] === hashHex) {
+            tierChanged = eng.frameTiers[frameIdx] !== 2;
+            eng.frameTiers[frameIdx] = 2;
+          }
+          if (!encodedByHw && (uploadToRustNow || true) && eng.connected && !eng.uploadedHashes.has(hashHex)) {
+            uploadBitmapToRustIdle(hashHex, bmp, Boolean(uploadToRustNow));
+          }
+          const now = performance.now();
+          const minInterval = (tl.isPlaying && !tl._aeCachingPass) ? 140 : 80;
+          if (tierChanged && now - eng.lastRulerCacheDrawTs > minInterval) {
+            eng.lastRulerCacheDrawTs = now;
+            tl.drawRuler();
           }
         }).catch(() => {
           eng.bitmapCapturePending = Math.max(0, (eng.bitmapCapturePending || 1) - 1);
           if (!encodedByHw && uploadToRustNow) eng.pendingUploadHashes.delete(hashHex);
         });
-      } else if (!encodedByHw && uploadToRustNow) {
-        eng.pendingUploadHashes.delete(hashHex);
-      }
-
-      // Smoothly update the green cache bar on the ruler right alongside the playhead!
-      const now = performance.now();
-      const minInterval = (tl.isPlaying && !tl._aeCachingPass) ? 140 : 90;
-      if (tierChanged && now - eng.lastRulerCacheDrawTs > minInterval) {
-        eng.lastRulerCacheDrawTs = now;
-        tl.drawRuler();
       }
     }
 
@@ -1912,9 +1952,12 @@
 
       const fps = Math.max(1, this.comp.fps || 30);
       const frameIdx = Math.max(0, Math.floor(timeSec * fps + 1e-4));
+      // During playback, snap evaluation strictly to the exact composition frame grid (frameIdx / fps)
+      // so computeFrameHashInfo, isFrameCached, renderAndCacheFrameSync, and clip end-boundaries match 100%
+      // (prevents sub-frame rAF timestamps like 1.045s past a 1.039s clip end from leaving frame 31 as a false uncached gap!).
+      const evalTime = this.isPlaying ? (frameIdx / fps) : timeSec;
       const total = ensureFrameArrays();
-      // Pass exact timeSec so newly added layers at sub-frame playhead positions NEVER hash-collide with pre-layer video frames!
-      const { hashHex, activeVisualCount } = computeFrameHashInfo(this, frameIdx, timeSec);
+      const { hashHex, activeVisualCount } = computeFrameHashInfo(this, frameIdx, evalTime);
 
       if (frameIdx < total) {
         const prevHash = eng.frameHashes[frameIdx];
@@ -1926,23 +1969,28 @@
         }
       }
 
-      // Empty timeline void (no active clips at timeSec) -> render fast directly, NEVER cache or turn green!
+      // Empty timeline void (no active clips at evalTime) -> render fast directly, NEVER cache or turn green!
       if (activeVisualCount === 0) {
-        safeOrigRenderFrameAt(timeSec, false);
+        safeOrigRenderFrameAt(evalTime, false);
         return;
       }
 
-      // Prefetch rolling window ahead from Rust 8GB LZ4 RAM Cache during playback so replay from start is 100% locked!
-      if (this.isPlaying && eng.connected && frameIdx !== eng._lastPrefetchFrame) {
+      // Prefetch rolling window ahead from Rust LZ4 RAM Cache & pre-warm upcoming decoders so transitions never stutter!
+      if (this.isPlaying && frameIdx !== eng._lastPrefetchFrame) {
         eng._lastPrefetchFrame = frameIdx;
-        const { w: rw, h: rh } = this.getRenderDims(false);
-        const lookahead = Math.max(2, Math.min(10, getDynamicHotMax(rw, rh) - 2));
-        for (let k = 1; k <= lookahead; k++) {
-          const nf = frameIdx + k;
-          if (nf >= total) break;
-          const nh = eng.frameHashes[nf];
-          if (nh && !eng.hotBitmaps.has(nh) && (hasInRustOrPending(nh) || eng.frameTiers[nf] >= 1)) {
-            prefetchFromRustCache(nh, nf, false);
+        if (typeof eng.prewarmUpcomingVideos === 'function') {
+          eng.prewarmUpcomingVideos(timeSec, 1.8);
+        }
+        if (eng.connected) {
+          const { w: rw, h: rh } = this.getRenderDims(false);
+          const lookahead = Math.max(2, Math.min(10, getDynamicHotMax(rw, rh) - 2));
+          for (let k = 1; k <= lookahead; k++) {
+            const nf = frameIdx + k;
+            if (nf >= total) break;
+            const nh = eng.frameHashes[nf];
+            if (nh && !eng.hotBitmaps.has(nh) && (hasInRustOrPending(nh) || eng.frameTiers[nf] >= 1)) {
+              prefetchFromRustCache(nh, nf, false);
+            }
           }
         }
       }
@@ -1962,7 +2010,8 @@
         if (this.isPlaying) {
           const waitStart = eng.rustMissTimers.get(hashHex) || performance.now();
           if (!eng.rustMissTimers.has(hashHex)) eng.rustMissTimers.set(hashHex, waitStart);
-          if (performance.now() - waitStart < 150) {
+          // Cap wait at 24ms (never freeze 150ms on a missing frame!)
+          if (performance.now() - waitStart < 24) {
             eng._rustFetchHits = (eng._rustFetchHits || 0) + 1;
             return;
           }
@@ -1983,20 +2032,29 @@
           if (c.kind === 'precomp' && c.preCompId) {
             const pc = c.preCompId === 'root' ? this._rootCompStash : (this.preComps || []).find((x) => x.id === c.preCompId);
             if (pc) {
-              const nt = (c.trimIn || 0) + (tSec - c.start) * (c.speed || 1);
-              checkVideosReady(pc.clips, nt, depth + 1);
+              const pSpd = Math.max(0.1, Math.min(8.0, c.speed || 1));
+              const pLt = tSec - c.start;
+              const nt = (c.timeRemapEnabled && c.keyframes?.timeRemap?.length > 0)
+                ? evalQuickKf(pLt, c.keyframes.timeRemap, pLt)
+                : (c.reversed
+                  ? ((c.trimIn || 0) + Math.max(0, c.duration - pLt) * pSpd)
+                  : ((c.trimIn || 0) + pLt * pSpd));
+              const clampedNt = Math.max(0, Math.min(Math.max(0.01, pc.comp?.duration || 3600), nt));
+              checkVideosReady(pc.clips, clampedNt, depth + 1);
               if (anyVideoNotReady) return;
             }
             continue;
           }
           if (c.kind !== 'video') continue;
           const v = this.clipMediaEls?.get(c.id);
-          const speed = Math.max(0.25, Math.min(4.0, c.speed || 1));
-          const targetSrcT = c.freezeFrame
+          const speed = Math.max(0.1, Math.min(8.0, c.speed || 1));
+          const maxSrcDur = Math.max(0.05, c.sourceDuration || (v?.duration > 0 && Number.isFinite(v.duration) ? v.duration : 3600));
+          const rawTargetSrcT = c.freezeFrame
             ? (c.freezeTime ?? c.trimIn ?? 0)
             : (c.reversed
-              ? Math.max(0, (c.trimIn || 0) + (c.duration - (tSec - c.start)) * speed)
+              ? Math.max(0, (c.trimIn || 0) + Math.max(0, c.duration - (tSec - c.start)) * speed)
               : Math.max(0, (c.trimIn || 0) + (tSec - c.start) * speed));
+          const targetSrcT = Math.max(0, Math.min(maxSrcDur - 0.04, rawTargetSrcT));
           const rawCt = v?.currentTime ?? -1;
           const rVfcT = v?._chiLastMediaTime;
           const vidT = (typeof rVfcT === 'number' && rVfcT >= 0 && Math.abs(rVfcT - rawCt) < 0.25) ? rVfcT : rawCt;
@@ -2017,7 +2075,7 @@
           }
         }
       };
-      checkVideosReady(this.clips, timeSec, 0);
+      checkVideosReady(this.clips, evalTime, 0);
 
       // Avoid black flash during brief (<180ms) mid-seek, but NEVER freeze the canvas indefinitely after comp/project switches!
       if (this.isPlaying && anyVideoMidSeekNoFrame && this.compCanvas && this.compCanvas.width > 16) {
@@ -2032,7 +2090,7 @@
 
       // Render fresh frame via existing WebGPU/WebGL2/Three.js compositor!
       const tUncached0 = performance.now();
-      safeOrigRenderFrameAt(timeSec, false);
+      safeOrigRenderFrameAt(evalTime, false);
       const uncachedMs = performance.now() - tUncached0;
       this._uncachedRenderMs = this._uncachedRenderMs
         ? (this._uncachedRenderMs * 0.65 + uncachedMs * 0.35)
@@ -2051,6 +2109,10 @@
     };
 
     // After Effects Sequential Frame-Accurate Caching Playback Helpers (used by timeline-studio.js startLoop!)
+    eng.isFrameVoid = function (frameIdx) {
+      const info = computeFrameHashInfo(tl, frameIdx);
+      return info.activeVisualCount === 0;
+    };
     eng.isFrameCached = function (frameIdx) {
       if (!tl.chiGraphics?.cacheEnabled) return false;
       const info = computeFrameHashInfo(tl, frameIdx);
@@ -2087,46 +2149,117 @@
       && glAccel.ok && typeof glAccel.supportsEffect === 'function' && glAccel.supportsEffect(eid)
     );
 
-    eng.hasHeavyEffectsAt = function (timeSec) {
-      let activeFxCount = 0;
-      for (let i = 0; i < tl.clips.length; i++) {
-        const c = tl.clips[i];
-        if (c.kind === 'audio' || timeSec < c.start || timeSec >= c.start + c.duration) continue;
-        const trk = tl.tracks.find((t) => t.id === c.trackId);
-        if (!trk || !trk.visible) continue;
-        if (c.motionBlur && tl.comp.motionBlur) return true;
-        if (c.kind === 'model3d') return true;
-        if (Array.isArray(c.effects)) {
-          for (let ei = 0; ei < c.effects.length; ei++) {
-            const fx = c.effects[ei];
-            if (!fx || !fx.enabled || !fx.effectId || fx.effectId === 'none') continue;
-            if (isGpuFastFx(fx.effectId)) continue;
-            activeFxCount++;
-            if (fx.effectId.startsWith('am_') || HEAVY_AE_IDS.has(fx.effectId)) return true;
+    // Look-ahead pre-warm upcoming clip/precomp video decoders so short back-to-back precomps (e.g. 0.4s) never stutter!
+    eng.prewarmUpcomingVideos = function (timeSec, horizonSec = 1.6) {
+      const visit = (clipsArr, tracksArr, tSec, winEnd, depth = 0, isUpcoming = false) => {
+        if (!Array.isArray(clipsArr) || depth > 5) return;
+        for (let i = 0; i < clipsArr.length; i++) {
+          const c = clipsArr[i];
+          if (c.start + c.duration <= tSec || c.start > winEnd) continue;
+          const trk = tracksArr?.find((t) => t.id === c.trackId);
+          if (trk && !trk.visible) continue;
+          const upcoming = isUpcoming || c.start > tSec;
+          if (c.kind === 'precomp' && c.preCompId) {
+            const pc = c.preCompId === 'root' ? tl._rootCompStash : (tl.preComps || []).find((x) => x.id === c.preCompId);
+            if (pc) {
+              const spd = Math.max(0.1, Math.min(8.0, c.speed || 1));
+              const localStart = Math.max(0, tSec - c.start);
+              const nt = (c.trimIn || 0) + localStart * spd;
+              const nEnd = (c.trimIn || 0) + Math.min(c.duration, winEnd - c.start) * spd;
+              visit(pc.clips, pc.tracks, nt, nEnd, depth + 1, upcoming);
+            }
+          } else if (c.kind === 'video') {
+            const v = tl.ensureClipMediaElement ? tl.ensureClipMediaElement(c) : tl.clipMediaEls?.get(c.id);
+            if (!v) continue;
+            if (v.readyState === 0 && v.src && !v._chiPrewarmed) {
+              v._chiPrewarmed = true;
+              try { v.load(); } catch {}
+            } else if (upcoming && v.readyState >= 1 && !v.seeking && v.paused) {
+              const spd = Math.max(0.1, Math.min(8.0, c.speed || 1));
+              const maxSrc = Math.max(0.05, c.sourceDuration || (v.duration > 0 && Number.isFinite(v.duration) ? v.duration : 100));
+              const targetT = c.reversed
+                ? Math.max(0, Math.min(maxSrc - 0.04, (c.trimIn || 0) + c.duration * spd))
+                : Math.max(0, Math.min(maxSrc - 0.04, c.trimIn || 0));
+              if (Math.abs(v.currentTime - targetT) > 0.25 && (!v._chiPreseekTarget || Math.abs(v._chiPreseekTarget - targetT) > 0.05)) {
+                v._chiPreseekTarget = targetT;
+                try { v.currentTime = targetT; } catch {}
+              }
+            }
           }
         }
-      }
+      };
+      try { visit(tl.clips, tl.tracks, timeSec, timeSec + horizonSec, 0, false); } catch {}
+    };
+
+    eng.hasHeavyEffectsAt = function (timeSec) {
+      let activeFxCount = 0;
+      const scan = (clipsArr, tracksArr, tSec, depth = 0) => {
+        if (!Array.isArray(clipsArr) || depth > 5) return false;
+        for (let i = 0; i < clipsArr.length; i++) {
+          const c = clipsArr[i];
+          if (c.kind === 'audio' || tSec < c.start || tSec >= c.start + c.duration) continue;
+          const trk = tracksArr?.find((t) => t.id === c.trackId);
+          if (!trk || !trk.visible) continue;
+          if (c.motionBlur && tl.comp.motionBlur) return true;
+          if (c.kind === 'model3d') return true;
+          if (c.kind === 'precomp' && c.preCompId) {
+            const pc = c.preCompId === 'root' ? tl._rootCompStash : (tl.preComps || []).find((x) => x.id === c.preCompId);
+            if (pc) {
+              const spd = Math.max(0.1, Math.min(8.0, c.speed || 1));
+              const lt = tSec - c.start;
+              const nt = Math.max(0, Math.min(Math.max(0.01, pc.comp?.duration || 3600), (c.reversed ? (c.trimIn || 0) + Math.max(0, c.duration - lt) * spd : (c.trimIn || 0) + lt * spd)));
+              if (scan(pc.clips, pc.tracks, nt, depth + 1)) return true;
+              // Nested precomps with active video + effects always benefit from sequential frame-accurate pass 1 caching
+              if (Array.isArray(pc.clips) && pc.clips.some((sc) => sc.kind === 'video' || sc.kind === 'adjustment')) activeFxCount++;
+            }
+          }
+          if (Array.isArray(c.effects)) {
+            for (let ei = 0; ei < c.effects.length; ei++) {
+              const fx = c.effects[ei];
+              if (!fx || !fx.enabled || !fx.effectId || fx.effectId === 'none') continue;
+              if (isGpuFastFx(fx.effectId)) continue;
+              activeFxCount++;
+              if (fx.effectId.startsWith('am_') || HEAVY_AE_IDS.has(fx.effectId) || fx.effectId === 'dithering' || fx.effectId === 'ae_posterize_time') return true;
+            }
+          }
+        }
+        return false;
+      };
+      if (scan(tl.clips, tl.tracks, timeSec, 0)) return true;
       return activeFxCount >= 2;
     };
 
     eng.isDefinitelyHeavyAt = function (timeSec) {
-      for (let i = 0; i < tl.clips.length; i++) {
-        const c = tl.clips[i];
-        if (c.kind === 'audio' || timeSec < c.start || timeSec >= c.start + c.duration) continue;
-        const trk = tl.tracks.find((t) => t.id === c.trackId);
-        if (!trk || !trk.visible) continue;
-        if (c.motionBlur && tl.comp.motionBlur) return true;
-        if (c.kind === 'model3d') return true;
-        if (Array.isArray(c.effects)) {
-          for (let ei = 0; ei < c.effects.length; ei++) {
-            const fx = c.effects[ei];
-            if (!fx || !fx.enabled || !fx.effectId || fx.effectId === 'none') continue;
-            if (isGpuFastFx(fx.effectId)) continue;
-            if (fx.effectId.startsWith('am_') || HEAVY_AE_IDS.has(fx.effectId)) return true;
+      const scan = (clipsArr, tracksArr, tSec, depth = 0) => {
+        if (!Array.isArray(clipsArr) || depth > 5) return false;
+        for (let i = 0; i < clipsArr.length; i++) {
+          const c = clipsArr[i];
+          if (c.kind === 'audio' || tSec < c.start || tSec >= c.start + c.duration) continue;
+          const trk = tracksArr?.find((t) => t.id === c.trackId);
+          if (!trk || !trk.visible) continue;
+          if (c.motionBlur && tl.comp.motionBlur) return true;
+          if (c.kind === 'model3d') return true;
+          if (c.kind === 'precomp' && c.preCompId) {
+            const pc = c.preCompId === 'root' ? tl._rootCompStash : (tl.preComps || []).find((x) => x.id === c.preCompId);
+            if (pc) {
+              const spd = Math.max(0.1, Math.min(8.0, c.speed || 1));
+              const lt = tSec - c.start;
+              const nt = Math.max(0, Math.min(Math.max(0.01, pc.comp?.duration || 3600), (c.reversed ? (c.trimIn || 0) + Math.max(0, c.duration - lt) * spd : (c.trimIn || 0) + lt * spd)));
+              if (scan(pc.clips, pc.tracks, nt, depth + 1)) return true;
+            }
+          }
+          if (Array.isArray(c.effects)) {
+            for (let ei = 0; ei < c.effects.length; ei++) {
+              const fx = c.effects[ei];
+              if (!fx || !fx.enabled || !fx.effectId || fx.effectId === 'none') continue;
+              if (isGpuFastFx(fx.effectId)) continue;
+              if (fx.effectId.startsWith('am_') || HEAVY_AE_IDS.has(fx.effectId) || fx.effectId === 'dithering' || fx.effectId === 'ae_posterize_time') return true;
+            }
           }
         }
-      }
-      return false;
+        return false;
+      };
+      return scan(tl.clips, tl.tracks, timeSec, 0);
     };
 
     eng.seekAllVideosToTime = async function (timeSec) {
@@ -2139,21 +2272,28 @@
           if (c.kind === 'precomp' && c.preCompId) {
             const pc = c.preCompId === 'root' ? tl._rootCompStash : (tl.preComps || []).find((x) => x.id === c.preCompId);
             if (pc) {
-              const nt = (c.trimIn || 0) + (tSec - c.start) * (c.speed || 1);
-              visit(pc.clips, nt, depth + 1);
+              const spd = Math.max(0.1, Math.min(8.0, c.speed || 1));
+              const lt = tSec - c.start;
+              const nt = (c.timeRemapEnabled && c.keyframes?.timeRemap?.length > 0)
+                ? evalQuickKf(lt, c.keyframes.timeRemap, lt)
+                : (c.reversed
+                  ? ((c.trimIn || 0) + Math.max(0, c.duration - lt) * spd)
+                  : ((c.trimIn || 0) + lt * spd));
+              visit(pc.clips, Math.max(0, Math.min(Math.max(0.01, pc.comp?.duration || 3600), nt)), depth + 1);
             }
             continue;
           }
           if (c.kind !== 'video') continue;
           const v = tl.ensureClipMediaElement ? tl.ensureClipMediaElement(c) : tl.clipMediaEls?.get(c.id);
           if (!v || v.error) continue;
-          const speed = Math.max(0.25, Math.min(4.0, c.speed || 1));
+          const speed = Math.max(0.1, Math.min(8.0, c.speed || 1));
           const lt = tSec - c.start;
+          const maxSrc = Math.max(0.05, c.sourceDuration || (v.duration > 0 && Number.isFinite(v.duration) ? v.duration : 100));
           const targetT = c.freezeFrame
             ? (c.freezeTime ?? c.trimIn ?? 0)
             : (c.reversed
-              ? Math.max(0, Math.min((c.sourceDuration || 100) - 0.02, (c.trimIn || 0) + (c.duration - lt) * speed))
-              : Math.max(0, Math.min((c.sourceDuration || 100) - 0.02, (c.trimIn || 0) + lt * speed)));
+              ? Math.max(0, Math.min(maxSrc - 0.04, (c.trimIn || 0) + Math.max(0, c.duration - lt) * speed))
+              : Math.max(0, Math.min(maxSrc - 0.04, (c.trimIn || 0) + lt * speed)));
           if (!v.paused) try { v.pause(); } catch {}
           if (Math.abs(v.currentTime - targetT) > 0.016 || v.readyState < 2) {
             waits.push(new Promise((resolve) => {
@@ -2947,8 +3087,9 @@
         const cfg = this.chiGraphics;
         const h = eng.health;
         const gpuName = h?.gpu?.name || glAccel.rendererName || 'Hardware GPU';
-        const cStats = h?.cache || { ramBytes: 0, ramFrames: 0, diskFrames: 0, cacheDir: '' };
+        const cStats = h?.cache || { ramBytes: 0, ramFrames: 0, diskBytes: 0, diskFrames: 0, cacheDir: '' };
         const ramUsedMb = (cStats.ramBytes / (1024 * 1024)).toFixed(1);
+        const diskUsedGb = ((cStats.diskBytes || 0) / (1024 * 1024 * 1024)).toFixed(2);
         const curCacheDir = cfg.cacheDir || cStats.cacheDir || 'Default';
         const sysRamGb = eng.totalRamGb || Math.max(8, Math.round(navigator.deviceMemory || 16));
         const maxRamMb = Math.max(2048, (sysRamGb - 1) * 1024);
@@ -2957,21 +3098,21 @@
         const fmtRamGb = (mb) => (mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb} MB`);
 
         gfxBody.innerHTML = `
-          <div class="chi-gpu-card">
+          <div class="chi-gpu-card" style="padding:8px 10px;">
             <div class="chi-gpu-card-top">
-              <div style="display:flex; align-items:center; gap:8px;">
-                <i class="ph ph-graphics-card" style="font-size:16px; color:var(--chi-accent);"></i>
-                <span style="font-size:12px; font-weight:600; color:var(--tl-text-bright);">${gpuName}</span>
+              <div style="display:flex; align-items:center; gap:7px;">
+                <i class="ph ph-graphics-card" style="font-size:15px; color:var(--chi-accent);"></i>
+                <span style="font-size:11.5px; font-weight:600; color:var(--tl-text-bright);">${gpuName}</span>
               </div>
               <span class="chi-gpu-pill ${eng.connected ? 'ok' : ''}">${eng.connected ? 'Active' : 'WebGL2'}</span>
             </div>
           </div>
 
-          <div class="chi-gfx-grid">
+          <div class="chi-gfx-grid" style="gap:8px;">
             <label class="chi-gfx-field">
               <span class="chi-set-sec-title">GPU</span>
               <select id="chi-gfx-api" class="tl-select">
-                <option value="auto" ${cfg.gpuAccelMode === 'auto' ? 'selected' : ''}>CUDA / DirectX 12</option>
+                <option value="auto" ${cfg.gpuAccelMode === 'auto' ? 'selected' : ''}>CUDA / DX12</option>
                 <option value="vulkan" ${cfg.gpuAccelMode === 'vulkan' ? 'selected' : ''}>Vulkan</option>
                 <option value="metal" ${cfg.gpuAccelMode === 'metal' ? 'selected' : ''}>Metal</option>
                 <option value="opencl" ${cfg.gpuAccelMode === 'opencl' ? 'selected' : ''}>OpenCL</option>
@@ -2980,17 +3121,17 @@
             </label>
 
             <label class="chi-gfx-field">
-              <span class="chi-set-sec-title">Video Decode</span>
+              <span class="chi-set-sec-title">Decode</span>
               <select id="chi-gfx-decode" class="tl-select">
                 <option value="auto" ${cfg.hwDecodeMode === 'auto' ? 'selected' : ''}>Auto</option>
                 <option value="cuda" ${cfg.hwDecodeMode === 'cuda' ? 'selected' : ''}>CUDA</option>
-                <option value="d3d11va" ${cfg.hwDecodeMode === 'd3d11va' ? 'selected' : ''}>Direct3D 11</option>
+                <option value="d3d11va" ${cfg.hwDecodeMode === 'd3d11va' ? 'selected' : ''}>D3D11</option>
                 <option value="cpu" ${cfg.hwDecodeMode === 'cpu' ? 'selected' : ''}>CPU</option>
               </select>
             </label>
 
             <label class="chi-gfx-field">
-              <span class="chi-set-sec-title">Antialiasing</span>
+              <span class="chi-set-sec-title">MSAA</span>
               <select id="chi-gfx-msaa" class="tl-select">
                 <option value="4" ${cfg.msaaSamples === 4 ? 'selected' : ''}>4×</option>
                 <option value="2" ${cfg.msaaSamples === 2 ? 'selected' : ''}>2×</option>
@@ -2999,13 +3140,13 @@
             </label>
 
             <label class="chi-gfx-field">
-              <span class="chi-set-sec-title">Color / Motion Blur</span>
-              <div style="display:flex; gap:6px;">
+              <span class="chi-set-sec-title">Color / MB</span>
+              <div style="display:flex; gap:5px;">
                 <select id="chi-gfx-prec" class="tl-select" style="flex:1;">
                   <option value="float16" ${cfg.colorPrecision === 'float16' ? 'selected' : ''}>16-bpc</option>
                   <option value="uint8" ${cfg.colorPrecision === 'uint8' ? 'selected' : ''}>8-bpc</option>
                 </select>
-                <select id="chi-gfx-mb" class="tl-select" style="width:78px;">
+                <select id="chi-gfx-mb" class="tl-select" style="width:66px;">
                   <option value="16" ${cfg.motionBlurSamples === 16 ? 'selected' : ''}>16×</option>
                   <option value="8" ${cfg.motionBlurSamples === 8 ? 'selected' : ''}>8×</option>
                   <option value="4" ${cfg.motionBlurSamples === 4 ? 'selected' : ''}>4×</option>
@@ -3014,50 +3155,54 @@
             </label>
           </div>
 
-          <div class="chi-gfx-toggles" style="flex-direction:row; flex-wrap:wrap; gap:14px;">
-            <label class="chi-gfx-check"><input type="checkbox" id="chi-gfx-shaderfx" ${cfg.gpuShaderFx ? 'checked' : ''}><span>GPU Effects</span></label>
-            <label class="chi-gfx-check"><input type="checkbox" id="chi-gfx-cache-on" ${cfg.cacheEnabled ? 'checked' : ''}><span>Frame Cache</span></label>
-            <label class="chi-gfx-check"><input type="checkbox" id="chi-gfx-prerender" ${cfg.backgroundPrerender ? 'checked' : ''}><span>Background Cache</span></label>
+          <div class="chi-gfx-toggles" style="flex-direction:row; flex-wrap:wrap; gap:12px;">
+            <label class="chi-gfx-check"><input type="checkbox" id="chi-gfx-shaderfx" ${cfg.gpuShaderFx ? 'checked' : ''}><span>GPU FX</span></label>
+            <label class="chi-gfx-check"><input type="checkbox" id="chi-gfx-cache-on" ${cfg.cacheEnabled ? 'checked' : ''}><span>Cache</span></label>
+            <label class="chi-gfx-check"><input type="checkbox" id="chi-gfx-prerender" ${cfg.backgroundPrerender ? 'checked' : ''}><span>BG Cache</span></label>
+            <label class="chi-gfx-check"><input type="checkbox" id="chi-gfx-hwcodec" ${cfg.hwCacheCodec ? 'checked' : ''}><span>NVENC</span></label>
           </div>
 
-          <div class="chi-cache-panel">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+          <div class="chi-cache-panel" style="padding:10px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:7px; gap:8px;">
               <span class="chi-set-sec-title" style="margin:0;">Cache</span>
-              <span style="font-size:10.5px; font-family:'Geist Mono',monospace; color:var(--chi-accent);">
-                ${ramUsedMb} MB / ${fmtRamGb(curRamMb)} · ${cStats.ramFrames} f
+              <span style="font-size:10px; font-family:'Geist Mono',monospace; color:var(--chi-accent);">
+                RAM ${ramUsedMb}M/${fmtRamGb(curRamMb)} · Disk ${diskUsedGb}/${curDiskGb}G
               </span>
             </div>
 
-            <div style="display:flex; gap:6px; align-items:center; margin-bottom:10px;">
-              <input id="chi-gfx-cache-dir" class="tl-input" type="text" readonly value="${curCacheDir.replace(/"/g, '&quot;')}" style="flex:1; font-size:10.5px; font-family:'Geist Mono',monospace; height:26px;" title="${curCacheDir.replace(/"/g, '&quot;')}">
-              <button type="button" id="chi-gfx-pick-dir" class="tl-btn" style="height:26px; flex-shrink:0;"><i class="ph ph-folder-open"></i><span>Choose...</span></button>
+            <div style="display:flex; gap:5px; align-items:center; margin-bottom:9px;">
+              <input id="chi-gfx-cache-dir" class="tl-input" type="text" readonly value="${curCacheDir.replace(/"/g, '&quot;')}" style="flex:1; font-size:10px; font-family:'Geist Mono',monospace; height:24px;" title="${curCacheDir.replace(/"/g, '&quot;')}">
+              <button type="button" id="chi-gfx-pick-dir" class="tl-btn" style="height:24px; width:26px; padding:0;" title="Choose Folder"><i class="ph ph-folder-open"></i></button>
+              <button type="button" id="chi-gfx-open-dir" class="tl-btn" style="height:24px; width:26px; padding:0;" title="Open Folder"><i class="ph ph-arrow-square-out"></i></button>
             </div>
 
-            <div style="display:grid; grid-template-columns:1.35fr 0.85fr; gap:12px; align-items:end;">
+            <div style="display:grid; grid-template-columns:1.25fr 0.95fr; gap:10px; align-items:end;">
               <div>
-                <div style="display:flex; justify-content:space-between; align-items:center; font-size:10.5px; color:var(--tl-text); margin-bottom:4px;">
-                  <span>RAM (${sysRamGb} GB)</span>
-                  <div style="display:inline-flex; align-items:center; gap:5px;">
-                    <input id="chi-gfx-ram-mb" class="tl-input" type="number" min="512" max="${maxRamMb}" step="1" value="${curRamMb}" style="width:74px; height:22px; font-size:11px; font-family:'Geist Mono',monospace; text-align:right; padding:0 5px;">
-                    <span style="font-size:10px; font-family:'Geist Mono',monospace; color:var(--tl-text-dim);">MB</span>
-                    <span id="chi-gfx-ram-lbl" style="font-size:9.5px; font-family:'Geist Mono',monospace; color:var(--tl-text-dim);">(${fmtRamGb(curRamMb)})</span>
+                <div style="display:flex; justify-content:space-between; align-items:center; font-size:10px; color:var(--tl-text); margin-bottom:3px;">
+                  <span>RAM</span>
+                  <div style="display:inline-flex; align-items:center; gap:4px;">
+                    <input id="chi-gfx-ram-mb" class="tl-input" type="number" min="512" max="${maxRamMb}" step="1" value="${curRamMb}" style="width:68px; height:20px; font-size:10.5px; font-family:'Geist Mono',monospace; text-align:right; padding:0 4px;">
+                    <span id="chi-gfx-ram-lbl" style="font-size:9.5px; font-family:'Geist Mono',monospace; color:var(--tl-text-dim);">MB</span>
                   </div>
                 </div>
                 <input id="chi-gfx-ram" type="range" min="512" max="${maxRamMb}" step="1" value="${curRamMb}" style="width:100%; accent-color:var(--chi-accent);">
               </div>
               <div>
-                <div style="display:flex; justify-content:space-between; font-size:10.5px; color:var(--tl-text); margin-bottom:4px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; font-size:10px; color:var(--tl-text); margin-bottom:3px;">
                   <span>Disk</span>
+                  <div style="display:inline-flex; gap:3px;">
+                    ${[8, 25, 50, 100].map((g) => `<button type="button" class="tl-btn" data-disk-preset="${g}" style="height:17px; padding:0 4px; font-size:9px; font-family:'Geist Mono',monospace; ${curDiskGb === g ? 'border-color:var(--chi-accent);color:var(--chi-accent);' : ''}">${g}</button>`).join('')}
+                  </div>
                 </div>
-                <div style="display:flex; align-items:center; gap:5px;">
-                  <input id="chi-gfx-disk-gb" class="tl-input" type="number" min="1" max="4096" step="1" value="${curDiskGb}" style="flex:1; height:26px; font-family:'Geist Mono',monospace; text-align:right;">
-                  <span style="font-size:11px; font-family:'Geist Mono',monospace; color:var(--tl-text-dim);">GB</span>
+                <div style="display:flex; align-items:center; gap:4px;">
+                  <input id="chi-gfx-disk-gb" class="tl-input" type="number" min="1" max="4096" step="1" value="${curDiskGb}" style="flex:1; height:24px; font-family:'Geist Mono',monospace; text-align:right;">
+                  <span style="font-size:10px; font-family:'Geist Mono',monospace; color:var(--tl-text-dim);">GB</span>
                 </div>
               </div>
             </div>
-            <div style="display:flex; gap:8px; margin-top:10px;">
-              <button type="button" id="chi-gfx-purge" class="tl-btn" style="height:26px;"><i class="ph ph-trash"></i><span>Purge Cache</span></button>
-              <button type="button" id="chi-gfx-open-log" class="tl-btn" style="height:26px;"><i class="ph ph-file-text"></i><span>Open Log</span></button>
+            <div style="display:flex; gap:6px; margin-top:9px;">
+              <button type="button" id="chi-gfx-purge" class="tl-btn" style="height:24px;"><i class="ph ph-trash"></i><span>Purge</span></button>
+              <button type="button" id="chi-gfx-open-log" class="tl-btn" style="height:24px;"><i class="ph ph-file-text"></i><span>Log</span></button>
             </div>
           </div>
         `;
@@ -3070,17 +3215,38 @@
         gfxBody.querySelector('#chi-gfx-shaderfx').onchange = (e) => this.applyChiGraphics({ gpuShaderFx: e.target.checked });
         gfxBody.querySelector('#chi-gfx-cache-on').onchange = (e) => this.applyChiGraphics({ cacheEnabled: e.target.checked });
         gfxBody.querySelector('#chi-gfx-prerender').onchange = (e) => this.applyChiGraphics({ backgroundPrerender: e.target.checked });
+        const hwEl = gfxBody.querySelector('#chi-gfx-hwcodec');
+        if (hwEl) hwEl.onchange = (e) => this.applyChiGraphics({ hwCacheCodec: e.target.checked });
 
         gfxBody.querySelector('#chi-gfx-pick-dir').onclick = async () => {
           try {
             const res = await fetch('/api/cache/pick-dir', { method: 'POST' }).then((r) => r.json());
             if (res && res.path) {
               this.applyChiGraphics({ cacheDir: res.path });
-              renderGfxBody();
-              this.showToast(`Cache folder set`);
+              setTimeout(() => renderGfxBody(), 250);
+              this.showToast('Cache folder updated');
             }
           } catch {}
         };
+        const openDirBtn = gfxBody.querySelector('#chi-gfx-open-dir');
+        if (openDirBtn) {
+          openDirBtn.onclick = async () => {
+            try {
+              await fetch('/api/cache/open-dir', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ path: cfg.cacheDir || cStats.cacheDir || '' }),
+              });
+            } catch {}
+          };
+        }
+        gfxBody.querySelectorAll('[data-disk-preset]').forEach((btn) => {
+          btn.onclick = () => {
+            const gb = parseInt(btn.dataset.diskPreset, 10) || 8;
+            this.applyChiGraphics({ diskCacheMb: gb * 1024 });
+            renderGfxBody();
+          };
+        });
 
         const ramEl = gfxBody.querySelector('#chi-gfx-ram');
         const ramMbEl = gfxBody.querySelector('#chi-gfx-ram-mb');
@@ -3089,7 +3255,7 @@
           const v = Math.max(512, Math.min(maxRamMb, Math.round(parseFloat(raw) || 8192)));
           ramEl.value = String(v);
           if (document.activeElement !== ramMbEl) ramMbEl.value = String(v);
-          if (ramLblEl) ramLblEl.textContent = `(${fmtRamGb(v)})`;
+          if (ramLblEl) ramLblEl.textContent = 'MB';
           this.applyChiGraphics({ ramCacheMb: v });
         };
         ramEl.oninput = () => applyRamMb(ramEl.value);
@@ -3140,6 +3306,46 @@
       });
       if (wantGfx) switchTab('graphics');
     };
+
+    // Automatic GPU Crash Recovery: rebuild WebGL2, disable risky hwCodec, clear dead ImageBitmaps & re-render!
+    eng.recoverFromGpuCrash = function (reason = 'gpu-crashed') {
+      try {
+        eng.cancelBackgroundCache();
+        eng.ramPreviewActive = false;
+        if (eng.hwCodec) {
+          eng.hwCodec.ok = false;
+          try { eng.hwCodec.reset(); } catch {}
+        }
+        if (tl.chiGraphics?.hwCacheCodec) {
+          tl.chiGraphics.hwCacheCodec = false;
+          saveGraphicsConfig(tl.chiGraphics);
+        }
+        for (const bmp of eng.hotBitmaps.values()) { try { bmp.close(); } catch {} }
+        eng.hotBitmaps.clear();
+        eng.hotOrder.length = 0;
+        eng.inFlightGet.clear();
+        eng.rustMissTimers.clear();
+        eng.hashesDirty = true;
+        eng.frameTiers.fill(0);
+        try { glAccel.init(); } catch {}
+        try { if (tl._glAccel && typeof tl._glAccel.init === 'function') tl._glAccel.init(); } catch {}
+        try { tl.engine3D?.renderer?.dispose?.(); if (tl.engine3D) tl.engine3D.renderer = null; } catch {}
+        try { tl.invalidatePrecompCache?.(); } catch {}
+        tl.showToast('GPU recovered — frame cache reset');
+        setTimeout(() => {
+          try { tl.resizeCompCanvas(false); tl.requestCompRender(); tl.drawRuler(); } catch {}
+        }, 120);
+      } catch (e) {
+        console.warn('[chi] GPU recovery error:', e);
+      }
+    };
+    window.chiNative?.onGpuCrashed?.((info) => {
+      window.__chiLog?.('WARN', 'gpu-recovery', `Recovering after GPU crash exitCode=${info?.exitCode}`);
+      eng.recoverFromGpuCrash(info?.reason || 'crashed');
+    });
+    window.addEventListener('webglcontextlost', () => {
+      eng.recoverFromGpuCrash('webglcontextlost');
+    }, true);
 
     // Kick off Rust engine connection right away!
     connectRustEngine();

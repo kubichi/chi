@@ -1290,6 +1290,17 @@ function startServer(callback) {
           }, () => null);
           return sendJson(res, 200, { path: pickedPath });
         }
+        if (req.method === 'POST' && cleanUrl === '/api/cache/open-dir') {
+          const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+          const targetDir = String(body.path || '').trim() || path.join(os.homedir(), 'AppData', 'Local', 'chi', 'frames');
+          try {
+            fs.mkdirSync(targetDir, { recursive: true });
+            await shell.openPath(targetDir);
+            return sendJson(res, 200, { ok: true, path: targetDir });
+          } catch (err) {
+            return sendJson(res, 500, { ok: false, error: err?.message || String(err) });
+          }
+        }
         if (req.method === 'POST' && cleanUrl === '/api/export/pick-path') {
           const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
           const ext = body.ext || 'mp4';
@@ -2358,6 +2369,15 @@ if (!gotSingleLock && !process.argv.some((a) => String(a).startsWith('--remote-d
 
   app.on('child-process-gone', (_ev, details) => {
     appendChiLog('CRASH', 'child-process-gone', `type=${details?.type} reason=${details?.reason} exitCode=${details?.exitCode} name=${details?.name || ''}`, getProcessMemSummary());
+    if (details?.type === 'GPU' && mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.webContents.send('chi:gpu-crashed', {
+          reason: details?.reason || 'crashed',
+          exitCode: details?.exitCode ?? -1,
+          ts: Date.now(),
+        });
+      } catch {}
+    }
   });
 
   app.whenReady().then(() => {

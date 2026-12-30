@@ -1555,12 +1555,28 @@
         this.importViaDialog();
       };
       list.ondragover = (e) => {
-        if (e.dataTransfer.types.includes('text/grainrad-media') || e.dataTransfer.types.includes('text/chi-comp')) {
+        if (
+          e.dataTransfer.types.includes('application/x-chi-bin-items') ||
+          e.dataTransfer.types.includes('text/grainrad-media') ||
+          e.dataTransfer.types.includes('text/chi-comp')
+        ) {
           e.preventDefault();
         }
       };
       list.ondrop = (e) => {
         if (e.target.closest('.chi-bin-folder')) return;
+        const multiRaw = e.dataTransfer.getData('application/x-chi-bin-items');
+        if (multiRaw) {
+          try {
+            const payload = JSON.parse(multiRaw);
+            if (Array.isArray(payload.mediaIds) || Array.isArray(payload.compIds)) {
+              e.preventDefault();
+              for (const mid of (payload.mediaIds || [])) this.moveBinItemToFolder('media', mid, null);
+              for (const cid of (payload.compIds || [])) this.moveBinItemToFolder('comp', cid, null);
+              return;
+            }
+          } catch {}
+        }
         const mid = e.dataTransfer.getData('text/grainrad-media');
         const cid = e.dataTransfer.getData('text/chi-comp');
         if (mid) { e.preventDefault(); this.moveBinItemToFolder('media', mid, null); }
@@ -1616,7 +1632,11 @@
           this.deleteBinFolder(fid);
         });
         row.ondragover = (e) => {
-          if (e.dataTransfer.types.includes('text/grainrad-media') || e.dataTransfer.types.includes('text/chi-comp')) {
+          if (
+            e.dataTransfer.types.includes('application/x-chi-bin-items') ||
+            e.dataTransfer.types.includes('text/grainrad-media') ||
+            e.dataTransfer.types.includes('text/chi-comp')
+          ) {
             e.preventDefault();
             row.classList.add('drag-over');
           }
@@ -1626,6 +1646,18 @@
           e.preventDefault();
           e.stopPropagation();
           row.classList.remove('drag-over');
+          const multiRaw = e.dataTransfer.getData('application/x-chi-bin-items');
+          if (multiRaw) {
+            try {
+              const payload = JSON.parse(multiRaw);
+              if (Array.isArray(payload.mediaIds) || Array.isArray(payload.compIds)) {
+                fld.collapsed = false;
+                for (const mid of (payload.mediaIds || [])) this.moveBinItemToFolder('media', mid, fid);
+                for (const cid of (payload.compIds || [])) this.moveBinItemToFolder('comp', cid, fid);
+                return;
+              }
+            } catch {}
+          }
           const mid = e.dataTransfer.getData('text/grainrad-media');
           const cid = e.dataTransfer.getData('text/chi-comp');
           if (mid) { fld.collapsed = false; this.moveBinItemToFolder('media', mid, fid); }
@@ -1698,6 +1730,10 @@
         row.ondragstart = (e) => {
           if (e.target.tagName === 'INPUT') { e.preventDefault(); return; }
           e.dataTransfer.setData('text/chi-comp', cid);
+          const inSel = this.selectedCompIds?.has?.(cid);
+          const mediaIds = inSel ? [...(this.selectedMediaIds || [])] : [];
+          const compIds = inSel ? [...(this.selectedCompIds || [])] : [cid];
+          e.dataTransfer.setData('application/x-chi-bin-items', JSON.stringify({ mediaIds, compIds }));
         };
         row.querySelector('[data-nest-comp]')?.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -1784,6 +1820,10 @@
         row.ondragstart = (e) => {
           if (e.target.tagName === 'INPUT') { e.preventDefault(); return; }
           e.dataTransfer.setData('text/grainrad-media', mid);
+          const inSel = this.selectedMediaIds?.has?.(mid);
+          const mediaIds = inSel ? [...(this.selectedMediaIds || [])] : [mid];
+          const compIds = inSel ? [...(this.selectedCompIds || [])] : [];
+          e.dataTransfer.setData('application/x-chi-bin-items', JSON.stringify({ mediaIds, compIds }));
         };
         row.ondblclick = (e) => {
           if (e.target.closest('.tl-bin-name, input, button')) return;

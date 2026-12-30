@@ -509,9 +509,33 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  min-height: 20px;
   font-size: 11px;
+  line-height: 1;
   color: #d6d6d6;
   cursor: pointer;
+}
+.tl-fx-check-row > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  line-height: 1;
+}
+.tl-fx-check-row label {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
+  margin: 0;
+  cursor: pointer;
+}
+.tl-kf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  vertical-align: middle;
+  margin: 0;
+  flex-shrink: 0;
 }
 .tl-fx-check-row input[type="checkbox"] {
   -webkit-appearance: none;
@@ -3408,6 +3432,51 @@ body[data-chi-theme="gray"] .tl-ctx-item:hover { background: #363c47; color: #ff
 body[data-chi-theme="gray"] .tl-ctx-sep { background: #3d434f; }
 body[data-chi-theme="gray"] .chi-mask-card { background: #202329; border-color: #3a3f4a; }
 body[data-chi-theme="gray"] .tl-fx-section { border-bottom-color: #363b45; }
+body[data-chi-theme="gray"] .tl-fx-slider,
+body[data-chi-theme="gray"] .tl-zoom-slider,
+body[data-chi-theme="gray"] .ps-slider,
+body[data-chi-theme="gray"] input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  background: #4e5666 !important;
+  border-radius: 999px;
+  border: 1px solid #353b46;
+  outline: none;
+}
+body[data-chi-theme="gray"] .tl-fx-slider::-webkit-slider-runnable-track,
+body[data-chi-theme="gray"] .tl-zoom-slider::-webkit-slider-runnable-track,
+body[data-chi-theme="gray"] .ps-slider::-webkit-slider-runnable-track,
+body[data-chi-theme="gray"] input[type="range"]::-webkit-slider-runnable-track {
+  height: 4px;
+  background: #555e70;
+  border-radius: 999px;
+}
+body[data-chi-theme="gray"] .tl-fx-slider::-webkit-slider-thumb,
+body[data-chi-theme="gray"] .tl-zoom-slider::-webkit-slider-thumb,
+body[data-chi-theme="gray"] .ps-slider::-webkit-slider-thumb,
+body[data-chi-theme="gray"] input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 11px;
+  height: 11px;
+  margin-top: -4px;
+  border-radius: 2px;
+  background: #f1f5f9 !important;
+  border: 1px solid #181b21 !important;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+}
+body[data-chi-theme="gray"] .tl-fx-slider:hover::-webkit-slider-thumb,
+body[data-chi-theme="gray"] .tl-zoom-slider:hover::-webkit-slider-thumb,
+body[data-chi-theme="gray"] .ps-slider:hover::-webkit-slider-thumb,
+body[data-chi-theme="gray"] input[type="range"]:hover::-webkit-slider-thumb {
+  background: #ffffff !important;
+  border-color: var(--chi-accent, #3446c5) !important;
+}
+body[data-chi-theme="gray"] .tl-fx-check-row {
+  color: #e2e7f0;
+}
 
 /* ==========================================================================
    WHITE THEME (Crisp High-Contrast Studio Light)

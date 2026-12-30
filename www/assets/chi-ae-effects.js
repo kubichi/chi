@@ -2492,10 +2492,15 @@
     }
 
     if (effectId === 'ae_motion_tile' || effectId === 'ae_cc_repetile') {
-      const b1 = getBuf(1, w, h);
-      b1.ctx.clearRect(0, 0, w, h);
-      b1.ctx.drawImage(srcCanvas, 0, 0, w, h);
-      const src = b1.ctx.getImageData(0, 0, w, h).data;
+      const hasContent = (srcCanvas.__contentW > 2 && srcCanvas.__contentH > 2 && (srcCanvas.__contentW < w - 1 || srcCanvas.__contentH < h - 1));
+      const cw = hasContent ? Math.max(2, Math.min(w, Math.round(srcCanvas.__contentW))) : w;
+      const ch = hasContent ? Math.max(2, Math.min(h, Math.round(srcCanvas.__contentH))) : h;
+      const cx = hasContent ? Math.max(0, Math.round(srcCanvas.__contentX || 0)) : 0;
+      const cy = hasContent ? Math.max(0, Math.round(srcCanvas.__contentY || 0)) : 0;
+      const b1 = getBuf(1, cw, ch);
+      b1.ctx.clearRect(0, 0, cw, ch);
+      b1.ctx.drawImage(srcCanvas, cx, cy, cw, ch, 0, 0, cw, ch);
+      const src = b1.ctx.getImageData(0, 0, cw, ch).data;
       const mirror = effectId === 'ae_motion_tile' ? Boolean(p.mirrorEdges) : (p.tiling === 'unfold');
       const brick = effectId === 'ae_cc_repetile' && p.tiling === 'brick';
       const scX = effectId === 'ae_motion_tile'
@@ -2504,40 +2509,38 @@
       const scY = effectId === 'ae_motion_tile'
         ? Math.max(0.25, (p.outputHeight ?? 200) / 100)
         : (1 + Math.max(0, Number(p.expandUp ?? 50)) / 100 + Math.max(0, Number(p.expandDown ?? 50)) / 100);
-      const outW = Math.max(16, Math.min(4096, Math.round(w * scX)));
-      const outH = Math.max(16, Math.min(4096, Math.round(h * scY)));
+      const outW = Math.max(16, Math.min(4096, Math.round(cw * scX)));
+      const outH = Math.max(16, Math.min(4096, Math.round(ch * scY)));
       const exp = getBuf(0, outW, outH);
       const dstImg = exp.ctx.createImageData(outW, outH);
       const dst = dstImg.data;
-      const offX = effectId === 'ae_motion_tile' ? ((Number(p.centerX ?? 50) - 50) / 100) * w : 0;
-      const offY = effectId === 'ae_motion_tile' ? ((Number(p.centerY ?? 50) - 50) / 100) * h : 0;
-      const phaseX = effectId === 'ae_motion_tile' ? (Number(p.phase ?? 0) / 360) * w : 0;
+      const offX = effectId === 'ae_motion_tile' ? ((Number(p.centerX ?? 50) - 50) / 100) * cw : 0;
+      const offY = effectId === 'ae_motion_tile' ? ((Number(p.centerY ?? 50) - 50) / 100) * ch : 0;
+      const phaseX = effectId === 'ae_motion_tile' ? (Number(p.phase ?? 0) / 360) * cw : 0;
       const eL = effectId === 'ae_cc_repetile' ? Math.max(0, Number(p.expandLeft ?? 50)) / 100 : (scX - 1) * 0.5;
       const eU = effectId === 'ae_cc_repetile' ? Math.max(0, Number(p.expandUp ?? 50)) / 100 : (scY - 1) * 0.5;
       for (let y = 0; y < outH; y++) {
-        const uy = (y / outH) * (h * scY) - eU * h - offY;
-        const ty = Math.floor(uy / h);
-        let sy = ((uy % h) + h) % h;
-        if (mirror && (Math.abs(ty) % 2 === 1)) sy = h - 1 - sy;
+        const uy = (y / outH) * (ch * scY) - eU * ch - offY;
+        const ty = Math.floor(uy / ch);
+        let sy = ((uy % ch) + ch) % ch;
+        if (mirror && (Math.abs(ty) % 2 === 1)) sy = ch - 1 - sy;
         for (let x = 0; x < outW; x++) {
-          let ux = (x / outW) * (w * scX) - eL * w - offX;
-          if ((brick || phaseX) && (Math.abs(ty) % 2 === 1)) ux += brick ? w * 0.5 : phaseX;
-          const tx = Math.floor(ux / w);
-          let sx = ((ux % w) + w) % w;
-          if (mirror && (Math.abs(tx) % 2 === 1)) sx = w - 1 - sx;
-          const s = (Math.floor(sy) * w + Math.floor(sx)) * 4;
+          let ux = (x / outW) * (cw * scX) - eL * cw - offX;
+          if ((brick || phaseX) && (Math.abs(ty) % 2 === 1)) ux += brick ? cw * 0.5 : phaseX;
+          const tx = Math.floor(ux / cw);
+          let sx = ((ux % cw) + cw) % cw;
+          if (mirror && (Math.abs(tx) % 2 === 1)) sx = cw - 1 - sx;
+          const s = (Math.floor(sy) * cw + Math.floor(sx)) * 4;
           const o = (y * outW + x) * 4;
           dst[o] = src[s]; dst[o + 1] = src[s + 1]; dst[o + 2] = src[s + 2]; dst[o + 3] = src[s + 3];
         }
       }
       exp.ctx.putImageData(dstImg, 0, 0);
-      const baseW = srcCanvas.__drawW || w;
-      const baseH = srcCanvas.__drawH || h;
       exp.cv.__preserveBounds = true;
-      exp.cv.__drawW = baseW * scX;
-      exp.cv.__drawH = baseH * scY;
-      exp.cv.__drawOffX = (srcCanvas.__drawOffX || 0) + (effectId === 'ae_cc_repetile' ? ((Math.max(0, Number(p.expandRight ?? 50)) - Math.max(0, Number(p.expandLeft ?? 50))) / 200) * baseW : 0);
-      exp.cv.__drawOffY = (srcCanvas.__drawOffY || 0) + (effectId === 'ae_cc_repetile' ? ((Math.max(0, Number(p.expandDown ?? 50)) - Math.max(0, Number(p.expandUp ?? 50))) / 200) * baseH : 0);
+      exp.cv.__drawW = cw * scX;
+      exp.cv.__drawH = ch * scY;
+      exp.cv.__drawOffX = (srcCanvas.__drawOffX || 0) + (hasContent ? (cx + cw * 0.5 - w * 0.5) : 0) + (effectId === 'ae_cc_repetile' ? ((Math.max(0, Number(p.expandRight ?? 50)) - Math.max(0, Number(p.expandLeft ?? 50))) / 200) * cw : 0);
+      exp.cv.__drawOffY = (srcCanvas.__drawOffY || 0) + (hasContent ? (cy + ch * 0.5 - h * 0.5) : 0) + (effectId === 'ae_cc_repetile' ? ((Math.max(0, Number(p.expandDown ?? 50)) - Math.max(0, Number(p.expandUp ?? 50))) / 200) * ch : 0);
       return exp.cv;
     }
 

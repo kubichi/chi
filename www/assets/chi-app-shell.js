@@ -127,40 +127,45 @@
       }
 
 
-      /* Minimal Top-Right Save-Only Notification Pill */
+      /* Minimal Square Save Notification (Matches regular .chi-toast style & position) */
       #chi-save-pill {
         position: fixed;
-        top: 44px;
-        right: 14px;
+        right: 18px;
+        bottom: 18px;
         z-index: 1000025;
         display: inline-flex;
         align-items: center;
         gap: 6px;
-        padding: 5px 11px;
-        border-radius: 999px;
-        background: var(--tl-panel, #16181e);
-        border: 1px solid var(--tl-border, rgba(255, 255, 255, 0.14));
-        color: var(--tl-text-bright, #f2f4f8);
-        font-family: 'Geist', -apple-system, BlinkMacSystemFont, sans-serif;
+        padding: 8px 14px;
+        border-radius: 0;
+        background: var(--tl-panel, #141920);
+        border: 1px solid var(--chi-accent, #3446c5);
+        color: var(--tl-text-bright, #e8f4ff);
+        font-family: 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
         font-size: 11px;
         font-weight: 500;
-        letter-spacing: -0.01em;
-        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+        letter-spacing: 0;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
         pointer-events: none;
         opacity: 0;
-        transform: translateY(-6px);
-        transition: opacity 160ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+        transform: translateY(6px);
+        transition: opacity 160ms ease, transform 160ms ease;
       }
       #chi-save-pill.show {
         opacity: 1;
         transform: translateY(0);
       }
       #chi-save-pill .chi-save-dot {
-        width: 7px;
-        height: 7px;
-        border-radius: 50%;
-        background: var(--chi-accent, #3446c5);
-        flex-shrink: 0;
+        display: none;
+      }
+      body[data-chi-theme="white"] #chi-save-pill {
+        background: #ffffff;
+        color: #111827;
+        box-shadow: 0 10px 28px rgba(15, 23, 42, 0.18);
+      }
+      body[data-chi-theme="gray"] #chi-save-pill {
+        background: #23262c;
+        color: #f0f2f5;
       }
 
       /* Frameless Window Bar Drag Support (Empty right/left areas draggable + IPC drag mode) */

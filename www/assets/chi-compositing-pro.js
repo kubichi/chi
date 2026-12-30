@@ -775,15 +775,23 @@
       const baseName = srcData.comp?.name || srcData.name || 'Comp';
       const newName = `${baseName} Copy`;
       const newId = uid('pcomp');
+      const srcFolderId = compId === 'root'
+        ? (this._rootCompFolderId || null)
+        : (srcData.folderId || null);
       const copy = {
         id: newId,
         name: newName,
+        folderId: srcFolderId,
         comp: { ...deepClone(srcData.comp), name: newName },
         tracks: deepClone(srcData.tracks || []),
         clips: deepClone(srcData.clips || []),
         markers: deepClone(srcData.markers || []),
       };
       this.preComps.push(copy);
+      // Mirror folder assignment inside binItems map if used by Media Bin folder renderer
+      if (srcFolderId && typeof this.moveBinItemToFolder === 'function') {
+        try { this.moveBinItemToFolder('comp', newId, srcFolderId); } catch {}
+      }
       this.renderMediaBin?.();
       this.renderCompTabs?.();
       this.showToast(`Duplicated "${newName}"`);
@@ -1016,11 +1024,14 @@
     };
 
     const evalPrecompNestedTime = (clip, pcComp, localT) => {
+      const spd = clamp(clip.speed || 1, 0.1, 8.0);
       let nestedT;
       if (clip.timeRemapEnabled && clip.keyframes?.timeRemap?.length > 0) {
         nestedT = evalMskKf(localT, clip.keyframes.timeRemap, localT);
+      } else if (clip.reversed) {
+        nestedT = (clip.trimIn || 0) + Math.max(0, clip.duration - localT) * spd;
       } else {
-        nestedT = (clip.trimIn || 0) + localT * (clip.speed || 1);
+        nestedT = (clip.trimIn || 0) + localT * spd;
       }
       nestedT = clamp(nestedT, 0, Math.max(0.01, pcComp.duration || 3600));
       if (pcComp.preserveFpsWhenNested && pcComp.fps > 0) {
@@ -1336,92 +1347,13 @@
     };
 
     // ------------------------------------------------------------------------
-    // 4. Reverse Layer, Freeze Frame & Recursive Nested Pre-Comp Video/Audio Playback!
+    // 4. Reverse Layer & Freeze Frame sync safety (nested Pre-Comp sync is handled authoritatively by timeline-studio.js!)
     // ------------------------------------------------------------------------
     const origSyncMedia = tl.syncMediaElementsForTime.bind(tl);
     tl.syncMediaElementsForTime = function (timeSec, playing, forceSeek = false) {
       origSyncMedia(timeSec, playing, forceSeek);
 
-      // Sync nested video & audio clips inside Pre-Compositions recursively!
-      const nowMs = performance.now();
-      const syncNestedCompClips = (compClips, compTracks, compTime, parentPlaying, parentSpeed, parentMuted, depth = 0) => {
-        if (!Array.isArray(compClips) || depth > 6) return;
-        const hasAudioSolo = (compTracks || []).some((t) => t.solo);
-        for (const sub of compClips) {
-          const trk = (compTracks || []).find((t) => t.id === sub.trackId);
-          const inRange = compTime >= sub.start && compTime < sub.start + sub.duration;
-          const localT = clamp(compTime - sub.start, 0, sub.duration);
-          const subSpeed = clamp(sub.speed || 1, 0.25, 4.0) * parentSpeed;
-          const subMuted = parentMuted || !trk || trk.muted || Boolean(sub.audioDetached) || (hasAudioSolo && !trk.solo) || (sub.kind === 'video' && !trk.visible);
-
-          if (sub.kind === 'precomp' && sub.preCompId) {
-            const pc = sub.preCompId === 'root' ? this._rootCompStash : (this.preComps || []).find((x) => x.id === sub.preCompId);
-            if (pc) {
-              const nextT = clamp((sub.trimIn || 0) + localT * (sub.speed || 1), 0, pc.comp?.duration || 3600);
-              syncNestedCompClips(pc.clips, pc.tracks, nextT, parentPlaying && inRange, subSpeed, subMuted || !inRange, depth + 1);
-            }
-            continue;
-          }
-
-          if (sub.kind !== 'video' && sub.kind !== 'audio') continue;
-          const el = this.ensureClipMediaElement(sub);
-          if (!el) continue;
-          const meta = this.clipSeekMeta.get(sub.id) || { lastSeekMs: 0, lastFrameCanvas: null };
-
-          if (!inRange || !trk || (!trk.visible && sub.kind === 'video')) {
-            if (!el.paused) try { el.pause(); } catch {}
-            continue;
-          }
-
-          let targetSrcTime = clamp((sub.trimIn || 0) + localT * (sub.speed || 1), 0, Math.max(0, (sub.sourceDuration || el.duration || 100) - 0.02));
-          if (sub.freezeFrame) {
-            targetSrcTime = clamp(sub.freezeTime ?? sub.trimIn ?? 0, 0, Math.max(0, (el.duration || 10) - 0.02));
-          } else if (sub.reversed) {
-            const endT = Math.min(el.duration || sub.sourceDuration || 5, (sub.trimIn || 0) + sub.duration * (sub.speed || 1));
-            targetSrcTime = clamp(endT - localT * (sub.speed || 1), 0, Math.max(0, (el.duration || 10) - 0.02));
-          }
-
-          const baseVolPct = (sub.volume ?? 1) * 100;
-          const evalVolPct = (sub.keyframes?.volume?.length > 0) ? evalMskKf(baseVolPct, sub.keyframes.volume, localT) : baseVolPct;
-          let vol = subMuted ? 0 : clamp(evalVolPct / 100, 0, 1);
-          el.muted = vol <= 0.001;
-          el.volume = clamp(vol, 0, 1);
-          const targetRate = clamp(Math.abs(this.shuttleSpeed || 1) * subSpeed, 0.25, 4.0);
-          if (Math.abs(el.playbackRate - targetRate) > 0.02) {
-            try { el.playbackRate = targetRate; } catch {}
-          }
-
-          if (parentPlaying && this.shuttleSpeed > 0 && !sub.reversed && !sub.freezeFrame) {
-            const drift = Math.abs(el.currentTime - targetSrcTime);
-            const needSeek = el.ended || (forceSeek && drift > 0.04) || (drift > 0.75 && nowMs - meta.lastSeekMs > 1200 && !el.seeking);
-            if (needSeek) {
-              try { el.currentTime = targetSrcTime; meta.lastSeekMs = nowMs; } catch {}
-            }
-            if ((el.paused || el.ended) && el.readyState >= 2) el.play().catch(() => {});
-          } else {
-            if (!el.paused) try { el.pause(); } catch {}
-            const drift = Math.abs(el.currentTime - targetSrcTime);
-            if ((forceSeek && drift > 0.015) || (drift > 0.03 && !el.seeking)) {
-              try { el.currentTime = targetSrcTime; meta.lastSeekMs = nowMs; } catch {}
-            }
-          }
-        }
-      };
-
-      const hasTopSolo = this.tracks.some((t) => t.solo);
       for (const clip of this.clips) {
-        if (clip.kind === 'precomp' && clip.preCompId) {
-          const pc = clip.preCompId === 'root' ? this._rootCompStash : (this.preComps || []).find((x) => x.id === clip.preCompId);
-          if (pc) {
-            const trk = this.tracks.find((t) => t.id === clip.trackId);
-            const inRange = timeSec >= clip.start && timeSec < clip.start + clip.duration;
-            const localT = clamp(timeSec - clip.start, 0, clip.duration);
-            const nestedT = clamp((clip.trimIn || 0) + localT * (clip.speed || 1), 0, pc.comp?.duration || 3600);
-            const parentMuted = !trk || trk.muted || !trk.visible || (hasTopSolo && !trk.solo);
-            syncNestedCompClips(pc.clips, pc.tracks, nestedT, playing && inRange, clamp(clip.speed || 1, 0.25, 4), parentMuted || !inRange, 0);
-          }
-          continue;
-        }
         if (clip.kind !== 'video') continue;
         if (!clip.reversed && !clip.freezeFrame) continue;
         const el = this.clipMediaEls.get(clip.id);
@@ -1881,25 +1813,10 @@
         }, true);
       }
       list.querySelectorAll('.tl-clip.kind-precomp[data-clip-id]').forEach((clipEl) => {
-        if (clipEl.querySelector('.chi-precomp-open-btn')) return;
         const cid = clipEl.dataset.clipId;
         const clip = this.clips.find((c) => c.id === cid);
         if (!clip || !clip.preCompId) return;
         clipEl.title = `${clip.name} (Double-click to open Pre-Comp)`;
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'chi-precomp-open-btn';
-        btn.title = 'Open Pre-Comp';
-        btn.innerHTML = '<i class="ph ph-arrow-square-out"></i>';
-        btn.style.cssText = 'position:absolute;right:5px;top:50%;transform:translateY(-50%);width:17px;height:17px;padding:0;border:1px solid rgba(255,255,255,0.22);border-radius:3px;background:rgba(10,14,22,0.55);color:#e6eefc;display:inline-flex;align-items:center;justify-content:center;font-size:11px;cursor:pointer;z-index:4;';
-        btn.onmousedown = (e) => { e.stopPropagation(); };
-        btn.onclick = (e) => {
-          e.stopPropagation();
-          e.preventDefault();
-          btn.blur();
-          this.switchActiveComp(clip.preCompId);
-        };
-        clipEl.appendChild(btn);
       });
     };
 
@@ -2117,9 +2034,14 @@
       await origLoadJson(jsonStr);
       try {
         const parsed = JSON.parse(jsonStr);
-        this.preComps = Array.isArray(parsed.preComps) ? parsed.preComps : [];
-        this.activeCompId = 'root';
-        this._rootCompStash = null;
+        this.preComps = Array.isArray(parsed.preComps) ? parsed.preComps : this.preComps;
+        if (parsed.activeCompId && parsed.activeCompId !== 'root' && this.preComps.some((p) => p.id === parsed.activeCompId)) {
+          this.activeCompId = parsed.activeCompId;
+          this._rootCompStash = parsed._rootCompStash || this._rootCompStash || null;
+        } else {
+          this.activeCompId = 'root';
+          this._rootCompStash = null;
+        }
         this.invalidatePrecompCache?.();
         this.renderCompTabs();
       } catch {}

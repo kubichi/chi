@@ -46,4 +46,10 @@ contextBridge.exposeInMainWorld('chiNative', {
   saveSettings: (cfg) => ipcRenderer.send('chi-save-settings', cfg || {}),
   getSplashUi: () => ipcRenderer.invoke('chi-get-splash-ui'),
   saveSplashUi: (meta) => ipcRenderer.invoke('chi-save-splash-ui', meta),
+  onGpuCrashed: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = (_ev, info) => { try { cb(info); } catch {} };
+    ipcRenderer.on('chi:gpu-crashed', handler);
+    return () => ipcRenderer.removeListener('chi:gpu-crashed', handler);
+  },
 });

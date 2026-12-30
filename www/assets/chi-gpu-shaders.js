@@ -1214,7 +1214,7 @@
     uniform sampler2D uTex;
     uniform vec2 uRes;
     uniform int uKind;
-    uniform vec4 uP1, uP2;
+    uniform vec4 uP1, uP2, uContentRect;
     uniform int uMode;
     out vec4 fragColor;
     ${GLSL_COMMON}
@@ -1304,19 +1304,25 @@
           uv = ctr + dv / asp;
         }
         fragColor = sampleEdge(uv, true);
-      } else if (uKind == 8) { // Motion Tile (True AE Outward Expansion + Mirror/Phase)
+      } else if (uKind == 8) { // Motion Tile (True AE Outward Expansion + Mirror/Phase around footage bounds!)
         vec2 sc = max(vec2(0.05), uP1.zw);
+        vec2 cOff = uContentRect.xy;
+        vec2 cSz = max(vec2(0.001), uContentRect.zw);
         vec2 tUv = (uv - 0.5) * sc + vec2(0.5) - (uP1.xy - 0.5);
         float row = floor(tUv.y);
         tUv.x += mod(abs(row), 2.0) * uP2.x;
         uv = uMode > 0 ? mirrorWrap(tUv) : fract(tUv);
+        uv = cOff + clamp(uv, 0.0, 1.0) * cSz;
         fragColor = texture(uTex, clamp(uv, 0.0, 1.0));
-      } else if (uKind == 9) { // CC Repetile (True AE Directional Outward Expansion)
+      } else if (uKind == 9) { // CC Repetile (True AE Directional Outward Expansion around footage bounds!)
+        vec2 cOff = uContentRect.xy;
+        vec2 cSz = max(vec2(0.001), uContentRect.zw);
         vec2 total = vec2(1.0 + uP1.x + uP1.y, 1.0 + uP1.z + uP1.w);
         vec2 tUv = uv * total - vec2(uP1.y, uP1.w);
         if (uMode == 1) uv = mirrorWrap(tUv);
         else if (uMode == 2) { float row = floor(tUv.y); uv = fract(vec2(tUv.x + mod(abs(row), 2.0) * 0.5, tUv.y)); }
         else uv = fract(tUv);
+        uv = cOff + clamp(uv, 0.0, 1.0) * cSz;
         fragColor = texture(uTex, clamp(uv, 0.0, 1.0));
       } else { // Scatter
         vec2 rnd = hash22(floor(uv * uRes) + vec2(uP1.y * 17.3, uP1.y * 31.1)) - 0.5;
@@ -1656,7 +1662,7 @@
     uniform sampler2D uTex;
     uniform vec2 uRes;
     uniform int uKind; // 0=dispMap, 1=setMatte, 2=pageTurn, 3=cornerPin
-    uniform vec4 uP1, uP2;
+    uniform vec4 uP1, uP2, uContentRect;
     uniform int uMode;
     out vec4 fragColor;
     float pickCh(vec4 c, int id) {
@@ -3030,6 +3036,15 @@
         this._uploadSrc(srcCanvas, 0);
         let outW = w, outH = h;
         let kind = 0, mode = 0, p1 = [0, 0, 0, 0], p2 = [0, 0, 0, 0];
+        let contentRect = [0, 0, 1, 1];
+        const hasContent = (srcCanvas.__contentW > 2 && srcCanvas.__contentH > 2 && (srcCanvas.__contentW < w - 1 || srcCanvas.__contentH < h - 1));
+        const cw = hasContent ? Math.min(w, srcCanvas.__contentW) : w;
+        const ch = hasContent ? Math.min(h, srcCanvas.__contentH) : h;
+        const cx = hasContent ? Math.max(0, srcCanvas.__contentX || 0) : 0;
+        const cy = hasContent ? Math.max(0, srcCanvas.__contentY || 0) : 0;
+        if (hasContent) {
+          contentRect = [cx / w, cy / h, cw / w, ch / h];
+        }
         if (effectId === 'ae_optics_compensation') { kind = 0; p1[0] = Number(p.fov ?? 65); mode = p.reverse ? 1 : 0; }
         else if (effectId === 'ae_offset') { kind = 1; p1 = [Number(p.shiftX ?? 25) / 100, Number(p.shiftY ?? 0) / 100, Number(p.blend ?? 0) / 100, 0]; }
         else if (effectId === 'ae_mirror') { kind = 2; p1 = [Number(p.centerX ?? 50) / 100, Number(p.centerY ?? 50) / 100, (Number(p.angle ?? 0) * Math.PI) / 180, 0]; }
@@ -3042,18 +3057,16 @@
           kind = 8;
           const scX = Math.max(0.25, Number(p.outputWidth ?? 200) / 100);
           const scY = Math.max(0.25, Number(p.outputHeight ?? 200) / 100);
-          outW = Math.max(16, Math.min(4096, Math.round(w * scX)));
-          outH = Math.max(16, Math.min(4096, Math.round(h * scY)));
+          outW = Math.max(16, Math.min(4096, Math.round(cw * scX)));
+          outH = Math.max(16, Math.min(4096, Math.round(ch * scY)));
           p1 = [Number(p.centerX ?? 50) / 100, Number(p.centerY ?? 50) / 100, scX, scY];
           p2[0] = Number(p.phase ?? 0) / 360;
           mode = p.mirrorEdges ? 1 : 0;
-          const baseW = srcCanvas.__drawW || w;
-          const baseH = srcCanvas.__drawH || h;
           this.canvas.__preserveBounds = true;
-          this.canvas.__drawW = baseW * scX;
-          this.canvas.__drawH = baseH * scY;
-          this.canvas.__drawOffX = srcCanvas.__drawOffX || 0;
-          this.canvas.__drawOffY = srcCanvas.__drawOffY || 0;
+          this.canvas.__drawW = cw * scX;
+          this.canvas.__drawH = ch * scY;
+          this.canvas.__drawOffX = (srcCanvas.__drawOffX || 0) + (hasContent ? (cx + cw * 0.5 - w * 0.5) : 0);
+          this.canvas.__drawOffY = (srcCanvas.__drawOffY || 0) + (hasContent ? (cy + ch * 0.5 - h * 0.5) : 0);
         }
         else if (effectId === 'ae_cc_repetile') {
           kind = 9;
@@ -3065,16 +3078,14 @@
           const eU = Math.max(0, Number(p.expandUp ?? 50) / 100);
           const sx = 1 + eL + eR;
           const sy = 1 + eU + eD;
-          outW = Math.max(16, Math.min(4096, Math.round(w * sx)));
-          outH = Math.max(16, Math.min(4096, Math.round(h * sy)));
+          outW = Math.max(16, Math.min(4096, Math.round(cw * sx)));
+          outH = Math.max(16, Math.min(4096, Math.round(ch * sy)));
           p1 = [eR, eL, eD, eU];
-          const baseW = srcCanvas.__drawW || w;
-          const baseH = srcCanvas.__drawH || h;
           this.canvas.__preserveBounds = true;
-          this.canvas.__drawW = baseW * sx;
-          this.canvas.__drawH = baseH * sy;
-          this.canvas.__drawOffX = (srcCanvas.__drawOffX || 0) + ((eR - eL) * 0.5) * baseW;
-          this.canvas.__drawOffY = (srcCanvas.__drawOffY || 0) + ((eD - eU) * 0.5) * baseH;
+          this.canvas.__drawW = cw * sx;
+          this.canvas.__drawH = ch * sy;
+          this.canvas.__drawOffX = (srcCanvas.__drawOffX || 0) + (hasContent ? (cx + cw * 0.5 - w * 0.5) : 0) + ((eR - eL) * 0.5) * cw;
+          this.canvas.__drawOffY = (srcCanvas.__drawOffY || 0) + (hasContent ? (cy + ch * 0.5 - h * 0.5) : 0) + ((eD - eU) * 0.5) * ch;
         }
         else { kind = 10; p1 = [Number(p.amount ?? 18) * scale, p.randomize ? timeSec : 0.0, 0, 0]; }
         this._prepPass(e, outW, outH, null);
@@ -3084,6 +3095,7 @@
         gl.uniform1i(this._u(e, 'uMode'), mode);
         gl.uniform4f(this._u(e, 'uP1'), p1[0], p1[1], p1[2], p1[3]);
         gl.uniform4f(this._u(e, 'uP2'), p2[0], p2[1], p2[2], p2[3]);
+        gl.uniform4f(this._u(e, 'uContentRect'), contentRect[0], contentRect[1], contentRect[2], contentRect[3]);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
         return this.canvas;
       }
