@@ -40,8 +40,11 @@ process.on('unhandledRejection', (reason) => {
 });
 appendChiLog('INFO', 'boot', `Chi starting | electron=${process.versions.electron} chromium=${process.versions.chrome} ramGB=${Math.round(os.totalmem() / 1073741824)} log=${CHI_LOG_FILE}`);
 
-// Use stable native DirectX 12 / WebGPU on Windows and allow video autoplay (avoid broken Windows Vulkan/zero-copy video black-frame flags)
+// Use stable native DirectX 12 / WebGPU on discrete GPU, enable GPU rasterization & accelerated 2D canvas, allow autoplay (avoid broken Windows Vulkan/zero-copy flags)
 app.commandLine.appendSwitch('enable-features', 'WebGPU');
+app.commandLine.appendSwitch('force_high_performance_gpu');
+app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('enable-accelerated-2d-canvas');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 app.commandLine.appendSwitch('js-flags', '--max-old-space-size=4096');
 
@@ -175,7 +178,10 @@ function clearRecentProjects() {
 
 function getProcessMemSummary() {
   try {
-    return app.getAppMetrics().map((m) => `${m.type}:${Math.round((m.memory?.workingSetSize || 0) / 1024)}MB`).join(' ');
+    const procs = app.getAppMetrics().map((m) => `${m.type}:${Math.round((m.memory?.workingSetSize || 0) / 1024)}MB`).join(' ');
+    const freeGb = (os.freemem() / 1073741824).toFixed(1);
+    const totalGb = (os.totalmem() / 1073741824).toFixed(1);
+    return `${procs} | SysFree:${freeGb}/${totalGb}GB`;
   } catch { return ''; }
 }
 

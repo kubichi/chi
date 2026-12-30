@@ -1050,7 +1050,7 @@ fn applyQuantize(color: vec3f, levels: f32) -> vec3f {
 fn applySharpen(color: vec3f, uv: vec2f, amount: f32) -> vec3f {
   if (abs(amount) < 0.01) { return color; }
 
-  let texelSize = 1.0 / uniforms.resolution;
+  let texelSize = 2.0 / uniforms.resolution;
 
   // Sample neighbors for Laplacian
   let n = textureSample(inputTexture, texSampler, uv + vec2f(0.0, -1.0) * texelSize).rgb;
@@ -1062,7 +1062,7 @@ fn applySharpen(color: vec3f, uv: vec2f, amount: f32) -> vec3f {
   let laplacian = color * 4.0 - n - s - e - w;
 
   // Positive amount = sharpen, negative = soften
-  return clamp(color + laplacian * amount * 0.5, vec3f(0.0), vec3f(1.0));
+  return clamp(color + laplacian * amount * 1.1, vec3f(0.0), vec3f(1.0));
 }
 
 // ============================================================================

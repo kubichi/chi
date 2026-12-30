@@ -363,6 +363,24 @@
       return p;
     }
 
+    _loc(prog, name) {
+      if (!this._locCache) this._locCache = new WeakMap();
+      let map = this._locCache.get(prog);
+      if (!map) { map = new Map(); this._locCache.set(prog, map); }
+      if (map.has(name)) return map.get(name);
+      const l = this.gl.getUniformLocation(prog, name);
+      map.set(name, l);
+      return l;
+    }
+
+    _aPos(prog) {
+      if (!this._aPosCache) this._aPosCache = new WeakMap();
+      if (this._aPosCache.has(prog)) return this._aPosCache.get(prog);
+      const l = this.gl.getAttribLocation(prog, 'aPos');
+      this._aPosCache.set(prog, l);
+      return l;
+    }
+
     runColorGrade(srcCanvas, w, h, cg) {
       if (!this.ok) return null;
       const gl = this.gl;
@@ -373,20 +391,20 @@
       gl.viewport(0, 0, w, h);
       gl.useProgram(this.gradeProg);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-      const loc = gl.getAttribLocation(this.gradeProg, 'aPos');
+      const loc = this._aPos(this.gradeProg);
       gl.enableVertexAttribArray(loc);
       gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
 
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.tex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, srcCanvas);
-      gl.uniform1i(gl.getUniformLocation(this.gradeProg, 'uTex'), 0);
-      gl.uniform1f(gl.getUniformLocation(this.gradeProg, 'uExp'), Number(cg.exposure || 0));
-      gl.uniform1f(gl.getUniformLocation(this.gradeProg, 'uCon'), Number(cg.contrast || 0));
-      gl.uniform1f(gl.getUniformLocation(this.gradeProg, 'uSat'), Number(cg.saturation || 0));
-      gl.uniform1f(gl.getUniformLocation(this.gradeProg, 'uTemp'), Number(cg.temperature || 0));
-      gl.uniform1f(gl.getUniformLocation(this.gradeProg, 'uHue'), Number(cg.hue || 0));
-      gl.uniform1f(gl.getUniformLocation(this.gradeProg, 'uVig'), Number(cg.vignette || 0));
+      gl.uniform1i(this._loc(this.gradeProg, 'uTex'), 0);
+      gl.uniform1f(this._loc(this.gradeProg, 'uExp'), Number(cg.exposure || 0));
+      gl.uniform1f(this._loc(this.gradeProg, 'uCon'), Number(cg.contrast || 0));
+      gl.uniform1f(this._loc(this.gradeProg, 'uSat'), Number(cg.saturation || 0));
+      gl.uniform1f(this._loc(this.gradeProg, 'uTemp'), Number(cg.temperature || 0));
+      gl.uniform1f(this._loc(this.gradeProg, 'uHue'), Number(cg.hue || 0));
+      gl.uniform1f(this._loc(this.gradeProg, 'uVig'), Number(cg.vignette || 0));
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       return this.canvas;
     }
@@ -401,7 +419,7 @@
       gl.viewport(0, 0, w, h);
       gl.useProgram(this.frostProg);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-      const loc = gl.getAttribLocation(this.frostProg, 'aPos');
+      const loc = this._aPos(this.frostProg);
       gl.enableVertexAttribArray(loc);
       gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
 
@@ -414,21 +432,21 @@
       const tb = (parseInt(tint.slice(5, 7), 16) || 255) / 255;
       const animSeed = p.animated ? Math.floor((timeSec * 1000) / Math.max(40, (p.animSpeed || 3000) / 30)) : 0;
 
-      gl.uniform1i(gl.getUniformLocation(this.frostProg, 'uTex'), 0);
-      gl.uniform2f(gl.getUniformLocation(this.frostProg, 'uRes'), w, h);
-      gl.uniform1f(gl.getUniformLocation(this.frostProg, 'uScatter'), Number(p.frostScatter ?? 45));
-      gl.uniform1f(gl.getUniformLocation(this.frostProg, 'uHaze'), Number(p.frostHaze ?? 40));
-      gl.uniform1f(gl.getUniformLocation(this.frostProg, 'uMilk'), Number(p.frostMilk ?? 14));
-      gl.uniform1f(gl.getUniformLocation(this.frostProg, 'uGrain'), Number(p.frostGrain ?? 18));
-      gl.uniform3f(gl.getUniformLocation(this.frostProg, 'uTint'), tr, tg, tb);
-      gl.uniform1f(gl.getUniformLocation(this.frostProg, 'uScale'), Number(p.frostScale ?? 100) / 100);
-      gl.uniform1f(gl.getUniformLocation(this.frostProg, 'uSeed'), animSeed);
-      gl.uniform1f(gl.getUniformLocation(this.frostProg, 'uCov'), Number(p.coverage ?? 100));
-      gl.uniform1f(gl.getUniformLocation(this.frostProg, 'uBright'), Number(p.brightness ?? 0));
-      gl.uniform1f(gl.getUniformLocation(this.frostProg, 'uCon'), Number(p.contrast ?? 100));
-      gl.uniform1f(gl.getUniformLocation(this.frostProg, 'uSat'), Number(p.saturation ?? 100));
-      gl.uniform1f(gl.getUniformLocation(this.frostProg, 'uHue'), Number(p.hue ?? 0));
-      gl.uniform1f(gl.getUniformLocation(this.frostProg, 'uInv'), p.invert ? 1.0 : 0.0);
+      gl.uniform1i(this._loc(this.frostProg, 'uTex'), 0);
+      gl.uniform2f(this._loc(this.frostProg, 'uRes'), w, h);
+      gl.uniform1f(this._loc(this.frostProg, 'uScatter'), Number(p.frostScatter ?? 45));
+      gl.uniform1f(this._loc(this.frostProg, 'uHaze'), Number(p.frostHaze ?? 40));
+      gl.uniform1f(this._loc(this.frostProg, 'uMilk'), Number(p.frostMilk ?? 14));
+      gl.uniform1f(this._loc(this.frostProg, 'uGrain'), Number(p.frostGrain ?? 18));
+      gl.uniform3f(this._loc(this.frostProg, 'uTint'), tr, tg, tb);
+      gl.uniform1f(this._loc(this.frostProg, 'uScale'), Number(p.frostScale ?? 100) / 100);
+      gl.uniform1f(this._loc(this.frostProg, 'uSeed'), animSeed);
+      gl.uniform1f(this._loc(this.frostProg, 'uCov'), Number(p.coverage ?? 100));
+      gl.uniform1f(this._loc(this.frostProg, 'uBright'), Number(p.brightness ?? 0));
+      gl.uniform1f(this._loc(this.frostProg, 'uCon'), Number(p.contrast ?? 100));
+      gl.uniform1f(this._loc(this.frostProg, 'uSat'), Number(p.saturation ?? 100));
+      gl.uniform1f(this._loc(this.frostProg, 'uHue'), Number(p.hue ?? 0));
+      gl.uniform1f(this._loc(this.frostProg, 'uInv'), p.invert ? 1.0 : 0.0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       return this.canvas;
     }
@@ -443,7 +461,7 @@
       gl.viewport(0, 0, w, h);
       gl.useProgram(this.orbProg);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-      const loc = gl.getAttribLocation(this.orbProg, 'aPos');
+      const loc = this._aPos(this.orbProg);
       gl.enableVertexAttribArray(loc);
       gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
 
@@ -451,20 +469,20 @@
       gl.bindTexture(gl.TEXTURE_2D, this.tex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, srcCanvas);
 
-      gl.uniform1i(gl.getUniformLocation(this.orbProg, 'uTex'), 0);
-      gl.uniform2f(gl.getUniformLocation(this.orbProg, 'uRes'), w, h);
-      gl.uniform2f(gl.getUniformLocation(this.orbProg, 'uCenter'), Number(p.orbX ?? 50) / 100, Number(p.orbY ?? 50) / 100);
-      gl.uniform1f(gl.getUniformLocation(this.orbProg, 'uSize'), Number(p.orbSize ?? 55));
-      gl.uniform1f(gl.getUniformLocation(this.orbProg, 'uRefract'), Number(p.orbRefraction ?? 55));
-      gl.uniform1f(gl.getUniformLocation(this.orbProg, 'uChroma'), Number(p.orbChroma ?? 80));
-      gl.uniform1f(gl.getUniformLocation(this.orbProg, 'uRim'), Number(p.orbRim ?? 60));
-      gl.uniform1f(gl.getUniformLocation(this.orbProg, 'uCov'), Number(p.coverage ?? 100));
-      gl.uniform1f(gl.getUniformLocation(this.orbProg, 'uBright'), Number(p.brightness ?? 0));
-      gl.uniform1f(gl.getUniformLocation(this.orbProg, 'uCon'), Number(p.contrast ?? 100));
-      gl.uniform1f(gl.getUniformLocation(this.orbProg, 'uSat'), Number(p.saturation ?? 100));
-      gl.uniform1f(gl.getUniformLocation(this.orbProg, 'uHue'), Number(p.hue ?? 0));
-      gl.uniform1f(gl.getUniformLocation(this.orbProg, 'uInv'), p.invert ? 1.0 : 0.0);
-      gl.uniform1f(gl.getUniformLocation(this.orbProg, 'uTime'), p.animated ? timeSec : 0.0);
+      gl.uniform1i(this._loc(this.orbProg, 'uTex'), 0);
+      gl.uniform2f(this._loc(this.orbProg, 'uRes'), w, h);
+      gl.uniform2f(this._loc(this.orbProg, 'uCenter'), Number(p.orbX ?? 50) / 100, Number(p.orbY ?? 50) / 100);
+      gl.uniform1f(this._loc(this.orbProg, 'uSize'), Number(p.orbSize ?? 55));
+      gl.uniform1f(this._loc(this.orbProg, 'uRefract'), Number(p.orbRefraction ?? 55));
+      gl.uniform1f(this._loc(this.orbProg, 'uChroma'), Number(p.orbChroma ?? 80));
+      gl.uniform1f(this._loc(this.orbProg, 'uRim'), Number(p.orbRim ?? 60));
+      gl.uniform1f(this._loc(this.orbProg, 'uCov'), Number(p.coverage ?? 100));
+      gl.uniform1f(this._loc(this.orbProg, 'uBright'), Number(p.brightness ?? 0));
+      gl.uniform1f(this._loc(this.orbProg, 'uCon'), Number(p.contrast ?? 100));
+      gl.uniform1f(this._loc(this.orbProg, 'uSat'), Number(p.saturation ?? 100));
+      gl.uniform1f(this._loc(this.orbProg, 'uHue'), Number(p.hue ?? 0));
+      gl.uniform1f(this._loc(this.orbProg, 'uInv'), p.invert ? 1.0 : 0.0);
+      gl.uniform1f(this._loc(this.orbProg, 'uTime'), p.animated ? timeSec : 0.0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       return this.canvas;
     }
@@ -727,7 +745,18 @@
             if (nestedT >= sub.start && nestedT < sub.start + sub.duration) {
               hashStr(sub.id);
               hashClipTransformAt(sub, nestedT);
-              hashInt(sub.effects?.length || 0);
+              if (sub.effects && sub.effects.length > 0) {
+            for (let ei = 0; ei < sub.effects.length; ei++) {
+              const ef = sub.effects[ei];
+              if (!ef || !ef.enabled || !ef.effectId || ef.effectId === 'none') continue;
+              hashStr(ef.effectId);
+              if (ef.effectSettings) {
+                if (ef.effectId.startsWith('ae_')) hashAny(ef.effectSettings.ae?.[ef.effectId], 1);
+                else if (ef.effectId.startsWith('am_')) hashAny(ef.effectSettings.am?.[ef.effectId], 1);
+                else hashAny(ef.effectSettings[ef.effectId], 1);
+              }
+            }
+          }
               if (sub.kind === 'video') {
                 const sSpd = sub.speed || 1;
                 const sLt = nestedT - sub.start;
@@ -866,8 +895,10 @@
       HOT_MAX: 360,
       // Per-frame hashes, active-content mask & tier map for #tl-ruler-canvas green/blue cache bar!
       frameHashes: [],
-      frameActive: new Uint8Array(0), // 1 = has visual layer, 0 = empty void (never shown green!)
-      frameTiers: new Uint8Array(0),  // 0=Empty, 1=Disk (Blue), 2=RAM (Green)
+      frameActive: new Uint8Array(0), // 1 = has visual layer, 0 = empty void (rendered green too with zero RAM!)
+      frameTiers: new Uint8Array(0),  // 0=Empty, 1=Disk (Blue), 2=RAM/Rendered (Green)
+      renderedVoidHashes: new Set(),  // hashes of rendered empty/black void frames (0 bytes RAM!)
+      _lastRenderFrameIdx: -1,
       hashesDirty: true,
       inFlightGet: new Set(),
       inFlightPut: 0,
@@ -999,6 +1030,7 @@
       eng.hotBitmaps.clear();
       eng.hotOrder.length = 0;
       eng.uploadedHashes.clear();
+      eng.renderedVoidHashes.clear();
       eng.pendingUploadHashes.clear();
       eng.putQueue.length = 0;
       eng.workerPutPending = 0;
@@ -1037,10 +1069,14 @@
       const workerCode = `
         let offCv = null, offCtx = null;
         let putQ = [], inFlightPut = 0;
+        let putQBytes = 0;
+        const MAX_PUT_Q_BYTES = 128 * 1024 * 1024;
+        const MAX_PUT_Q_COUNT = 12;
         function drain() {
           while (inFlightPut < 3 && putQ.length > 0) {
             const job = putQ.shift();
             if (!job) break;
+            putQBytes = Math.max(0, putQBytes - (job.rawBuf ? job.rawBuf.byteLength : 0));
             inFlightPut++;
             fetch(job.url + '/engine/cache/put?hash=' + job.hashHex + '&w=' + job.w + '&h=' + job.h, {
               method: 'POST',
@@ -1063,6 +1099,7 @@
           if (!msg) return;
           if (msg.op === 'purge') {
             putQ.length = 0;
+            putQBytes = 0;
             if (offCv) { offCv.width = 1; offCv.height = 1; }
             return;
           }
@@ -1071,6 +1108,11 @@
             try {
               if (!bmp || bmp.width < 16 || bmp.height < 16) {
                 try { bmp && bmp.close(); } catch {}
+                self.postMessage({ op: 'putDone', hashHex: msg.hashHex, ok: false });
+                return;
+              }
+              if (putQ.some((j) => j.hashHex === msg.hashHex)) {
+                try { bmp.close(); } catch {}
                 self.postMessage({ op: 'putDone', hashHex: msg.hashHex, ok: false });
                 return;
               }
@@ -1086,7 +1128,14 @@
               offCtx.drawImage(bmp, 0, 0, w, h);
               try { bmp.close(); } catch {}
               const rawBuf = offCtx.getImageData(0, 0, w, h).data.buffer;
+              // Hard byte/count cap so putQ can NEVER blow up renderer/worker memory (-36861 OOM!)
+              while (putQ.length > 0 && (putQ.length >= MAX_PUT_Q_COUNT || putQBytes + rawBuf.byteLength > MAX_PUT_Q_BYTES)) {
+                const dropped = putQ.shift();
+                putQBytes = Math.max(0, putQBytes - (dropped.rawBuf ? dropped.rawBuf.byteLength : 0));
+                self.postMessage({ op: 'putDone', hashHex: dropped.hashHex, ok: false });
+              }
               putQ.push({ url: msg.url, hashHex: msg.hashHex, w, h, rawBuf });
+              putQBytes += rawBuf.byteLength;
               drain();
             } catch {
               try { bmp && bmp.close(); } catch {}
@@ -1119,7 +1168,9 @@
       `;
       try {
         const blob = new Blob([workerCode], { type: 'application/javascript' });
-        const worker = new Worker(URL.createObjectURL(blob));
+        const workerUrl = URL.createObjectURL(blob);
+        const worker = new Worker(workerUrl);
+        try { URL.revokeObjectURL(workerUrl); } catch {}
         worker.onmessage = (ev) => {
           const msg = ev.data;
           if (!msg) return;
@@ -1220,8 +1271,8 @@
 
     function getDynamicHotMax(w, h) {
       const frameBytes = Math.max(1, (w || 640) * (h || 360) * 4);
-      // VRAM-safe GPU ImageBitmap ring (~256 MB: ~7-8 frames @ 4K, ~30 frames @ 1080p!)
-      const maxRingMb = Math.max(160, Math.min(320, Math.round((tl.chiGraphics?.ramCacheMb || 8192) * 0.035)));
+      // VRAM-safe GPU ImageBitmap ring (128–256 MB: leaves generous headroom against -36861 OOM while keeping ~40-54 hot frames!)
+      const maxRingMb = Math.max(128, Math.min(256, Math.round((tl.chiGraphics?.ramCacheMb || 8192) * 0.03)));
       return Math.max(4, Math.min(Math.max(eng.HOT_MAX || 32, 40), Math.floor((maxRingMb * 1024 * 1024) / frameBytes)));
     }
 
@@ -1653,7 +1704,7 @@
             tierChanged = eng.frameTiers[frameIdx] !== 2;
             eng.frameTiers[frameIdx] = 2;
           }
-          if (!encodedByHw && (uploadToRustNow || true) && eng.connected && !eng.uploadedHashes.has(hashHex)) {
+          if (!encodedByHw && eng.connected && !eng.uploadedHashes.has(hashHex) && !eng.pendingUploadHashes.has(hashHex)) {
             uploadBitmapToRustIdle(hashHex, bmp, Boolean(uploadToRustNow));
           }
           const now = performance.now();
@@ -1715,11 +1766,18 @@
         return;
       }
       if (eng.inFlightGet.has(hashHex)) return;
+      // Hard byte-budgeted GET cap so rapid scrubbing over evicted 4K frames NEVER allocates GBs of arrayBuffer+ImageData!
+      const { w: gw, h: gh } = tl.getRenderDims(false);
+      const getBytes = Math.max(1, (gw || 640) * (gh || 360) * 4) * 2;
+      const maxGets = Math.max(2, Math.min(8, Math.floor((128 * 1024 * 1024) / getBytes)));
+      if (!drawWhenReady && eng.inFlightGet.size >= maxGets) return;
+      if (eng.inFlightGet.size >= maxGets + 2) return;
       if (!hasInRustOrPending(hashHex) && frameIdx >= 0 && frameIdx < eng.frameTiers.length && eng.frameTiers[frameIdx] === 0) return;
 
       eng.inFlightGet.add(hashHex);
-      // Hardware WebCodecs path: fetch tiny ~150-450KB packet (~1.6ms!) -> NVDEC hardware decode (~7ms @ 4K)!
-      if (eng.hwCodec && eng.hwCodec.ok) {
+      // Hardware WebCodecs path ONLY when experimental hwCacheCodec is explicitly enabled!
+      // Otherwise ALL Rust LZ4 GETs run inside the off-thread cacheWorker (zero main-thread stalls/spikes!)
+      if (eng.hwCodec && eng.hwCodec.ok && tl.chiGraphics?.hwCacheCodec) {
         fetch(`${eng.url}/engine/cache/get?hash=${hashHex}`)
           .then(async (res) => {
             if (res.status !== 200) {
@@ -1826,7 +1884,7 @@
         eng.frameHashes[f] = info.hashHex;
         eng.frameActive[f] = info.activeVisualCount > 0 ? 1 : 0;
         if (info.activeVisualCount === 0) {
-          eng.frameTiers[f] = 0;
+          eng.frameTiers[f] = eng.renderedVoidHashes.has(info.hashHex) ? 2 : 0;
         } else if (eng.hotBitmaps.has(info.hashHex) || hasInRustOrPending(info.hashHex)) {
           eng.frameTiers[f] = 2;
         } else if (eng.frameTiers[f] === 2) {
@@ -1857,7 +1915,7 @@
 
       for (let f = 0; f < total; f++) {
         if (!eng.frameActive[f]) {
-          eng.frameTiers[f] = 0;
+          eng.frameTiers[f] = eng.renderedVoidHashes.has(eng.frameHashes[f]) ? 2 : 0;
         } else if (eng.hotBitmaps.has(eng.frameHashes[f])) {
           eng.frameTiers[f] = 2;
         }
@@ -1964,16 +2022,38 @@
         eng.frameActive[frameIdx] = activeVisualCount > 0 ? 1 : 0;
         if (prevHash !== hashHex) {
           eng.frameHashes[frameIdx] = hashHex;
-          eng.frameTiers[frameIdx] = activeVisualCount > 0 && (eng.hotBitmaps.has(hashHex) || hasInRustOrPending(hashHex)) ? 2 : 0;
+          const isCachedNow = activeVisualCount > 0
+            ? (eng.hotBitmaps.has(hashHex) || hasInRustOrPending(hashHex))
+            : eng.renderedVoidHashes.has(hashHex);
+          eng.frameTiers[frameIdx] = isCachedNow ? 2 : 0;
           eng.hashesDirty = true;
         }
       }
 
-      // Empty timeline void (no active clips at evalTime) -> render fast directly, NEVER cache or turn green!
+      // Empty/black timeline void -> render fast directly & mark green with zero extra RAM!
       if (activeVisualCount === 0) {
         safeOrigRenderFrameAt(evalTime, false);
+        if (hashHex) {
+          eng.renderedVoidHashes.add(hashHex);
+          if (frameIdx < total) eng.frameTiers[frameIdx] = 2;
+        }
+        // Close tiny 1-6 frame skipped void holes during rapid rAF ticks
+        if (this.isPlaying && eng._lastRenderFrameIdx >= 0 && frameIdx > eng._lastRenderFrameIdx && frameIdx - eng._lastRenderFrameIdx <= 6) {
+          for (let nf = eng._lastRenderFrameIdx + 1; nf < frameIdx; nf++) {
+            if (nf >= total) break;
+            const nInfo = computeFrameHashInfo(this, nf);
+            if (nInfo.activeVisualCount === 0 && nInfo.hashHex) {
+              eng.frameHashes[nf] = nInfo.hashHex;
+              eng.frameActive[nf] = 0;
+              eng.renderedVoidHashes.add(nInfo.hashHex);
+              eng.frameTiers[nf] = 2;
+            }
+          }
+        }
+        eng._lastRenderFrameIdx = frameIdx;
         return;
       }
+      eng._lastRenderFrameIdx = frameIdx;
 
       // Prefetch rolling window ahead from Rust LZ4 RAM Cache & pre-warm upcoming decoders so transitions never stutter!
       if (this.isPlaying && frameIdx !== eng._lastPrefetchFrame) {
@@ -2169,8 +2249,9 @@
               visit(pc.clips, pc.tracks, nt, nEnd, depth + 1, upcoming);
             }
           } else if (c.kind === 'video') {
-            const v = tl.ensureClipMediaElement ? tl.ensureClipMediaElement(c) : tl.clipMediaEls?.get(c.id);
+            const v = tl.ensureClipMediaElement ? tl.ensureClipMediaElement(c, false) : tl.clipMediaEls?.get(c.id);
             if (!v) continue;
+            if (v.preload === 'metadata') v.preload = 'auto';
             if (v.readyState === 0 && v.src && !v._chiPrewarmed) {
               v._chiPrewarmed = true;
               try { v.load(); } catch {}
@@ -2219,7 +2300,7 @@
               if (!fx || !fx.enabled || !fx.effectId || fx.effectId === 'none') continue;
               if (isGpuFastFx(fx.effectId)) continue;
               activeFxCount++;
-              if (fx.effectId.startsWith('am_') || HEAVY_AE_IDS.has(fx.effectId) || fx.effectId === 'dithering' || fx.effectId === 'ae_posterize_time') return true;
+              if (fx.effectId.startsWith('am_') || HEAVY_AE_IDS.has(fx.effectId)) return true;
             }
           }
         }
@@ -2253,7 +2334,7 @@
               const fx = c.effects[ei];
               if (!fx || !fx.enabled || !fx.effectId || fx.effectId === 'none') continue;
               if (isGpuFastFx(fx.effectId)) continue;
-              if (fx.effectId.startsWith('am_') || HEAVY_AE_IDS.has(fx.effectId) || fx.effectId === 'dithering' || fx.effectId === 'ae_posterize_time') return true;
+              if (fx.effectId.startsWith('am_') || HEAVY_AE_IDS.has(fx.effectId)) return true;
             }
           }
         }
@@ -2332,6 +2413,9 @@
       if (activeVisualCount > 0 && tl.compCanvas) {
         // Persist EVERY sequentially rendered frame straight into Rust 8GB LZ4 RAM Cache so replay from start NEVER re-renders!
         cacheRenderedFrame(hashHex, tl.compCanvas, frameIdx, true);
+      } else if (hashHex) {
+        eng.renderedVoidHashes.add(hashHex);
+        if (frameIdx < total) eng.frameTiers[frameIdx] = 2;
       }
       return ms;
     };
@@ -2369,7 +2453,7 @@
         ctx.fillRect(runX0, 0, Math.max(1.5, x1 - runX0), 3);
       };
       for (let f = f0; f <= f1; f++) {
-        const tier = eng.frameActive[f] ? eng.frameTiers[f] : 0;
+        const tier = eng.frameTiers[f];
         const x = (f / fps) * this.pxPerSec - scrollLeft;
         if (tier !== runTier) {
           flush(x);
@@ -2447,9 +2531,24 @@
       const media = tl.mediaBin?.find((m) => m.id === clip.mediaId);
       if (!media || !media.url) return null;
       const existing = eng.bgVideoEls.get(clip.id);
-      if (existing && existing.url === media.url) return existing.el;
+      if (existing && existing.url === media.url) {
+        existing.usedAt = performance.now();
+        return existing.el;
+      }
       if (existing) {
         try { existing.el.pause(); existing.el.removeAttribute('src'); existing.el.load(); } catch {}
+        eng.bgVideoEls.delete(clip.id);
+      }
+      // Hard LRU cap of 2 hidden background decoders so 4K projects NEVER exhaust NVDEC/PartitionAlloc!
+      while (eng.bgVideoEls.size >= 2) {
+        let oldestId = null, oldestTs = Infinity;
+        for (const [cid, entry] of eng.bgVideoEls.entries()) {
+          if ((entry.usedAt || 0) < oldestTs) { oldestTs = entry.usedAt || 0; oldestId = cid; }
+        }
+        if (!oldestId) break;
+        const oldEntry = eng.bgVideoEls.get(oldestId);
+        try { oldEntry.el.pause(); oldEntry.el.removeAttribute('src'); oldEntry.el.load(); } catch {}
+        eng.bgVideoEls.delete(oldestId);
       }
       const el = document.createElement('video');
       el.crossOrigin = 'anonymous';
@@ -2457,7 +2556,7 @@
       el.playsInline = true;
       el.muted = true;
       el.src = media.url;
-      eng.bgVideoEls.set(clip.id, { el, url: media.url });
+      eng.bgVideoEls.set(clip.id, { el, url: media.url, usedAt: performance.now() });
       return el;
     }
 
@@ -2490,7 +2589,12 @@
           if (c.kind === 'precomp' && c.preCompId) {
             const pc = c.preCompId === 'root' ? tl._rootCompStash : (tl.preComps || []).find((x) => x.id === c.preCompId);
             if (pc) {
-              const nt = (c.trimIn || 0) + (tSec - c.start) * (c.speed || 1);
+              const pSpd = Math.max(0.1, Math.min(8.0, c.speed || 1));
+              const pLt = tSec - c.start;
+              const rawNt = c.reversed
+                ? ((c.trimIn || 0) + Math.max(0, c.duration - pLt) * pSpd)
+                : ((c.trimIn || 0) + pLt * pSpd);
+              const nt = Math.max(0, Math.min(Math.max(0.01, pc.comp?.duration || 3600), rawNt));
               visit(pc.clips, nt, depth + 1);
             }
             continue;
@@ -2499,13 +2603,14 @@
           const v = ensureBgVideoEl(c);
           if (!v) continue;
           bgOverrides.set(c.id, v);
-          const speed = Math.max(0.25, Math.min(4.0, c.speed || 1));
+          const speed = Math.max(0.1, Math.min(8.0, c.speed || 1));
           const lt = tSec - c.start;
+          const maxSrc = Math.max(0.05, c.sourceDuration || (v.duration > 0 && Number.isFinite(v.duration) ? v.duration : 100));
           const targetT = c.freezeFrame
             ? (c.freezeTime ?? c.trimIn ?? 0)
             : (c.reversed
-              ? Math.max(0, Math.min((c.sourceDuration || 100) - 0.02, (c.trimIn || 0) + (c.duration - lt) * speed))
-              : Math.max(0, Math.min((c.sourceDuration || 100) - 0.02, (c.trimIn || 0) + lt * speed)));
+              ? Math.max(0, Math.min(maxSrc - 0.04, (c.trimIn || 0) + Math.max(0, c.duration - lt) * speed))
+              : Math.max(0, Math.min(maxSrc - 0.04, (c.trimIn || 0) + lt * speed)));
           if (!v.paused) try { v.pause(); } catch {}
           if (Math.abs(v.currentTime - targetT) > 0.016 || v.readyState < 2) {
             waits.push(new Promise((resolve) => {
@@ -2624,6 +2729,7 @@
       if (!tl.chiGraphics.cacheEnabled || !tl.chiGraphics.backgroundPrerender) return;
       if (!tl.clips.length || document.querySelector('.tl-modal-backdrop')) return;
       if (performance.now() - eng.lastUserActivityTs < 1400 || tl._isAdjustingFx) return;
+      if ((eng.bitmapCapturePending || 0) >= 2 || (eng.workerPutPending || 0) >= 4) return;
 
       // NEVER run background video decode/prerender for plain un-effected single-layer footage!
       // Hardware NVDEC plays plain video at ~0.3ms/frame (<15% GPU); pre-caching it only wastes 99% GPU & VRAM!
@@ -2798,13 +2904,15 @@
       eng.inFlightGet.clear();
       eng.rustMissTimers.clear();
       eng._lastPrefetchFrame = -1;
+      eng._lastRenderFrameIdx = -1;
       eng._videoMidSeekStartTs = 0;
       eng.frameHashes = [];
       eng.frameActive = new Uint8Array(0);
       eng.frameTiers = new Uint8Array(0);
       eng.hashesDirty = true;
+      releaseAllBgVideoDecoders();
       if (isProjectSwitch) {
-        releaseAllBgVideoDecoders();
+        eng.renderedVoidHashes.clear();
         tl.invalidatePrecompCache?.();
       }
       try {
@@ -3322,6 +3430,7 @@
         }
         for (const bmp of eng.hotBitmaps.values()) { try { bmp.close(); } catch {} }
         eng.hotBitmaps.clear();
+        eng.renderedVoidHashes.clear();
         eng.hotOrder.length = 0;
         eng.inFlightGet.clear();
         eng.rustMissTimers.clear();

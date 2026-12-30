@@ -3124,18 +3124,18 @@ body[data-chi-theme="gray"] .chi-3d-toolbar {
   box-shadow: inset 2px 0 0 rgba(224, 184, 76, 0.45);
 }
 .chi-inline-rename {
-  flex: 0 1 132px;
-  min-width: 56px;
-  max-width: 140px;
-  height: 18px;
-  line-height: 16px;
+  flex: 0 1 108px;
+  min-width: 44px;
+  max-width: 118px;
+  height: 16px;
+  line-height: 14px;
   background: var(--tl-bg);
   border: 1px solid var(--chi-accent);
   border-radius: 2px;
   color: var(--tl-text-bright);
   font-family: inherit;
-  font-size: 11px;
-  padding: 0 4px;
+  font-size: 10px;
+  padding: 0 3px;
   margin: 0;
   box-sizing: border-box;
   box-shadow: none;
@@ -4265,22 +4265,37 @@ body[data-chi-theme="white"] .tl-ctx-item.sub-open {
 
 /* Inline Rename Input (Timeline Layers, Media Bin Items, Comps, Folders) */
 .chi-inline-rename {
-  height: 18px !important;
-  line-height: 16px !important;
-  min-width: 56px;
-  max-width: 140px;
-  flex: 0 1 132px;
-  padding: 0 4px !important;
+  height: 16px !important;
+  line-height: 14px !important;
+  min-width: 44px;
+  max-width: 118px;
+  flex: 0 1 108px;
+  padding: 0 3px !important;
   margin: 0 !important;
   background: var(--tl-surface);
   border: 1px solid var(--chi-accent) !important;
   border-radius: 2px !important;
   color: var(--tl-text-bright);
   font-family: 'Geist', sans-serif;
-  font-size: 11px !important;
+  font-size: 10px !important;
   box-sizing: border-box;
   box-shadow: none !important;
   outline: none !important;
+}
+.chi-bin-row .chi-inline-rename {
+  height: 15px !important;
+  line-height: 13px !important;
+  min-width: 40px;
+  max-width: 108px;
+  flex: 1 1 auto;
+  width: 100%;
+  padding: 0 3px !important;
+  font-size: 10px !important;
+}
+.tl-tracks-scroll.tl-panning,
+.tl-tracks-scroll.tl-panning * {
+  cursor: grabbing !important;
+  user-select: none !important;
 }
 
 /* Graph Editor Selected Keyframe Time & Value Editor Bar */

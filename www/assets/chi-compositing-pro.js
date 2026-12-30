@@ -1278,11 +1278,19 @@
 
             if (sub.kind === 'adjustment') {
               if (sub.effects && sub.effects.some((f) => f.enabled && f.effectId && f.effectId !== 'none')) {
-                let current = buf.cv;
+                if (this.layerCanvas.width !== pw || this.layerCanvas.height !== ph) {
+                  this.layerCanvas.width = pw; this.layerCanvas.height = ph;
+                }
+                this.layerCtx.clearRect(0, 0, pw, ph);
+                this.layerCtx.drawImage(buf.cv, 0, 0, pw, ph);
+                let current = this.layerCanvas;
                 for (const fx of sub.effects) {
                   if (fx.enabled && fx.effectId && fx.effectId !== 'none') {
                     current = this.applyGrainradEffectToCanvas(current, this.evaluateClipEffectAt(sub, fx, slt), nestedT, false, { preserveAlpha: false, clip: sub, localT: slt });
                   }
+                }
+                if (typeof this.applyClipMaskAndMatte === 'function' && sub.masks && sub.masks.length > 0) {
+                  current = this.applyClipMaskAndMatte(sub, current, pw, ph, effScale, slt, nestedT);
                 }
                 compositeSub(pCtx, current, tr.blendMode || 'source-over', subOp, pw, ph);
               }

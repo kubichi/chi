@@ -2667,13 +2667,23 @@
         }
       });
 
-      // Restore exact timeline scroll position synchronously + next frame so toggling ANYTHING never jumps!
+      // Restore exact timeline scroll position synchronously; on next frame ONLY recover if DOM rebuild reset scroll to 0
+      // (NEVER clobber intentional zoom-to-mouse, zoom-slider, or middle-mouse pan scroll positions!)
       if (scrollEl) {
+        const keepX = !this._skipScrollLeftRestore;
         scrollEl.scrollTop = savedScrollTop;
-        scrollEl.scrollLeft = savedScrollLeft;
+        if (keepX) scrollEl.scrollLeft = savedScrollLeft;
+        const snapSeq = (this._tlScrollRestoreSeq = (this._tlScrollRestoreSeq || 0) + 1);
+        const snapL = scrollEl.scrollLeft;
+        const snapT = scrollEl.scrollTop;
         requestAnimationFrame(() => {
-          scrollEl.scrollTop = savedScrollTop;
-          scrollEl.scrollLeft = savedScrollLeft;
+          if (this._tlScrollRestoreSeq !== snapSeq || this._tlPan || this._skipScrollLeftRestore) return;
+          if (scrollEl.scrollTop === 0 && savedScrollTop > 0 && snapT === savedScrollTop) {
+            scrollEl.scrollTop = savedScrollTop;
+          }
+          if (keepX && scrollEl.scrollLeft === 0 && savedScrollLeft > 0 && snapL === savedScrollLeft) {
+            scrollEl.scrollLeft = savedScrollLeft;
+          }
         });
       }
     };

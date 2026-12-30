@@ -4873,7 +4873,21 @@
 
     async addProbedMedia(info) {
       const existing = this.mediaBin.find((m) => m.path && m.path === info.path);
-      if (existing) return existing;
+      if (existing) {
+        const nextUrl = info.mediaUrl && info.mediaUrl !== existing.url
+          ? info.mediaUrl
+          : (existing.url ? existing.url.split('?')[0] + `?v=${Date.now()}` : info.mediaUrl);
+        if (info.width) existing.width = info.width;
+        if (info.height) existing.height = info.height;
+        if (info.fps) existing.fps = info.fps;
+        if (info.duration) existing.duration = info.duration;
+        if (info.hasAudio !== undefined) existing.hasAudio = !!info.hasAudio;
+        if (info.mediaUrl && existing.url !== info.mediaUrl) {
+          existing.url = nextUrl;
+          this.renderMediaBin();
+        }
+        return existing;
+      }
 
       const item = {
         id: uid('med'),
@@ -5927,15 +5941,19 @@
       return audioClip;
     }
 
-    ensureClipMediaElement(clip) {
+    ensureClipMediaElement(clip, lazyPreload = false) {
       if (clip.kind !== 'video' && clip.kind !== 'audio') return null;
-      if (this.clipMediaEls.has(clip.id)) return this.clipMediaEls.get(clip.id);
+      if (this.clipMediaEls.has(clip.id)) {
+        const curEl = this.clipMediaEls.get(clip.id);
+        if (!lazyPreload && curEl.preload === 'metadata') curEl.preload = 'auto';
+        return curEl;
+      }
       const media = this.mediaBin.find((m) => m.id === clip.mediaId);
       if (!media || !media.url) return null;
 
       const el = document.createElement(clip.kind === 'video' ? 'video' : 'audio');
       el.crossOrigin = 'anonymous';
-      el.preload = 'auto';
+      el.preload = lazyPreload ? 'metadata' : 'auto';
       el.playsInline = true;
       if (clip.kind === 'video') el.muted = true; // Keep video hardware-only muted until fallback needed (zero WASAPI stall!)
       el.src = media.url;
@@ -5964,7 +5982,20 @@
 
     reconcileClipMediaElements() {
       const alive = new Set();
+      const activeIds = new Set();
       const allClips = [];
+      const markActivePrecomp = (arr, depth = 0) => {
+        if (!Array.isArray(arr) || depth > 5) return;
+        for (const c of arr) {
+          if (!c || !c.id) continue;
+          activeIds.add(c.id);
+          if (c.kind === 'precomp' && c.preCompId) {
+            const pc = c.preCompId === 'root' ? this._rootCompStash : (this.preComps || []).find((x) => x.id === c.preCompId);
+            if (pc) markActivePrecomp(pc.clips, depth + 1);
+          }
+        }
+      };
+      markActivePrecomp(this.clips, 0);
       const collect = (arr) => {
         if (!Array.isArray(arr)) return;
         for (const c of arr) {
@@ -5980,14 +6011,23 @@
       }
       for (const [cid, el] of this.clipMediaEls.entries()) {
         if (!alive.has(cid)) {
-          try { el.pause(); el.src = ''; } catch {}
+          // Immediately release Chromium native 4K hardware decoder & DPB buffers (prevents -36861 OOM!)
+          try {
+            el.pause();
+            el.removeAttribute('src');
+            el.load();
+            el._chiPrewarmed = false;
+            el._chiPreseekTarget = null;
+          } catch {}
           this.clipMediaEls.delete(cid);
           this.clipSeekMeta.delete(cid);
+        } else if (el.tagName === 'VIDEO' && !activeIds.has(cid) && el.preload === 'auto' && el.paused) {
+          el.preload = 'metadata';
         }
       }
       for (const c of allClips) {
         if (c.kind === 'video' || c.kind === 'audio') {
-          this.ensureClipMediaElement(c);
+          this.ensureClipMediaElement(c, c.kind === 'video' && !activeIds.has(c.id));
         }
       }
     }
@@ -9272,8 +9312,12 @@
           this.selectMediaBinItem(row.dataset.mediaId);
         };
         row.ondragstart = (e) => {
+          try { e.dataTransfer.clearData(); } catch {}
+          e.dataTransfer.effectAllowed = 'copyMove';
           e.dataTransfer.setData('text/grainrad-media', row.dataset.mediaId);
+          this._activeBinDrag = { kind: 'media', id: row.dataset.mediaId, mediaIds: [row.dataset.mediaId], compIds: [] };
         };
+        row.ondragend = () => { this._activeBinDrag = null; };
         row.ondblclick = () => {
           const m = this.mediaBin.find((x) => x.id === row.dataset.mediaId);
           if (m) this.addClipFromMedia(m, null, this.playhead);
@@ -10662,7 +10706,9 @@
           document.activeElement.blur();
         }
         if (e.target.files && e.target.files.length > 0) {
-          this.importBrowserFiles(e.target.files);
+          const picked = Array.from(e.target.files);
+          e.target.value = '';
+          this.importBrowserFiles(picked);
         }
       };
 
@@ -10946,9 +10992,26 @@
       });
 
       ws.querySelector('#tl-zoom-slider').oninput = (e) => {
-        this.pxPerSec = this.sliderToPxPerSec(parseFloat(e.target.value) || 0);
+        const sc = ws.querySelector('#tl-tracks-scroll');
+        const oldPx = Math.max(0.1, this.pxPerSec);
+        const playheadRelX = sc ? (this.playhead * oldPx - sc.scrollLeft) : 0;
+        const nextPx = this.sliderToPxPerSec(parseFloat(e.target.value) || 0);
+        this.pxPerSec = nextPx;
+        this._skipScrollLeftRestore = true;
         this.renderTracks();
+        if (sc && playheadRelX >= 0 && playheadRelX <= Math.max(80, sc.clientWidth - HEADER_W)) {
+          const inner = document.getElementById('tl-tracks-inner');
+          const targetScroll = Math.max(0, this.playhead * nextPx - playheadRelX);
+          if (inner) {
+            const needW = HEADER_W + targetScroll + sc.clientWidth + 120;
+            if ((parseFloat(inner.style.width) || 0) < needW) inner.style.width = `${Math.ceil(needW)}px`;
+          }
+          sc.scrollLeft = targetScroll;
+        }
+        this._tlScrollRestoreSeq = (this._tlScrollRestoreSeq || 0) + 1;
+        this._skipScrollLeftRestore = false;
         this.drawRuler();
+        this.updatePlayheadVisuals();
       };
 
       click('#tl-btn-save-proj', () => this.saveProjectFile());
@@ -11161,13 +11224,14 @@
           }
           return;
         }
-        // Alt+Scroll zooms Timeline horizontally anchored under mouse cursor (rAF-coalesced so video playback stays silky smooth!)
-        if (e.altKey) {
+        // Alt+Scroll OR Ctrl+Scroll zooms Timeline horizontally strictly anchored under live mouse cursor!
+        if (e.altKey || e.ctrlKey) {
           e.preventDefault();
-          const refRect = isRuler ? rulerVp.getBoundingClientRect() : scroll.getBoundingClientRect();
-          const relX = Math.max(0, e.clientX - refRect.left - (isRuler ? 0 : HEADER_W));
+          const cssZoom = parseFloat(document.documentElement.style.zoom) || 1;
+          const originLeft = rulerVp ? rulerVp.getBoundingClientRect().left : (scroll.getBoundingClientRect().left + HEADER_W * cssZoom);
+          const relX = Math.max(0, (e.clientX - originLeft) / cssZoom);
           const curPx = tlPendingPx !== null ? tlPendingPx : this.pxPerSec;
-          if (tlPendingPx === null) {
+          if (tlPendingPx === null || Math.abs(relX - tlPendingRelX) > 2) {
             tlPendingAnchorSec = (scroll.scrollLeft + relX) / Math.max(0.1, curPx);
             tlPendingRelX = relX;
           }
@@ -11177,12 +11241,22 @@
             tlWheelRaf = requestAnimationFrame(() => {
               tlWheelRaf = 0;
               if (tlPendingPx === null) return;
-              this.pxPerSec = tlPendingPx;
+              const nextPx = tlPendingPx;
               tlPendingPx = null;
+              this.pxPerSec = nextPx;
               const sl = ws.querySelector('#tl-zoom-slider');
               if (sl) sl.value = this.pxPerSecToSlider(this.pxPerSec);
+              this._skipScrollLeftRestore = true;
               this.renderTracks();
-              scroll.scrollLeft = Math.max(0, tlPendingAnchorSec * this.pxPerSec - tlPendingRelX);
+              const targetScroll = Math.max(0, tlPendingAnchorSec * this.pxPerSec - tlPendingRelX);
+              const inner = document.getElementById('tl-tracks-inner');
+              if (inner) {
+                const needW = HEADER_W + targetScroll + scroll.clientWidth + 120;
+                if ((parseFloat(inner.style.width) || 0) < needW) inner.style.width = `${Math.ceil(needW)}px`;
+              }
+              scroll.scrollLeft = targetScroll;
+              this._tlScrollRestoreSeq = (this._tlScrollRestoreSeq || 0) + 1;
+              this._skipScrollLeftRestore = false;
               this.drawRuler();
               this.updatePlayheadVisuals();
             });
@@ -11198,7 +11272,27 @@
       scroll.addEventListener('wheel', (e) => handleTimelineWheelZoom(e, false), { passive: false });
       rulerVp.addEventListener('wheel', (e) => handleTimelineWheelZoom(e, true), { passive: false });
 
+      const startTimelinePan = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const zoom = parseFloat(document.documentElement.style.zoom) || 1;
+        this._tlPan = {
+          startX: e.clientX,
+          startY: e.clientY,
+          origScrollL: scroll.scrollLeft,
+          origScrollT: scroll.scrollTop,
+          zoom,
+        };
+        scroll.classList.add('tl-panning');
+      };
+      scroll.addEventListener('auxclick', (e) => { if (e.button === 1) e.preventDefault(); });
+      rulerVp.addEventListener('auxclick', (e) => { if (e.button === 1) e.preventDefault(); });
+
       scroll.addEventListener('mousedown', (e) => {
+        if (e.button === 1) {
+          startTimelinePan(e);
+          return;
+        }
         if (e.button !== 0) return;
         // Start rubber-band multi-layer/clip/keyframe marquee when dragging empty timeline area or track lane (NOT on clips, keyframes, or headers)
         if (e.target.closest('.tl-clip, .tl-sub-kf, .tl-track-header, .tl-sub-header, .tl-sub-lane, button, input, select')) return;
@@ -11229,20 +11323,30 @@
       });
 
       scroll.ondragover = (e) => {
-        if (e.dataTransfer.types.includes('text/grainrad-media')) {
+        if (e.dataTransfer.types.includes('text/grainrad-media') || e.dataTransfer.types.includes('text/chi-comp')) {
           e.preventDefault();
         }
       };
       scroll.ondrop = (e) => {
-        if (e.target.closest('.tl-track-lane')) return;
-        const mid = e.dataTransfer.getData('text/grainrad-media');
-        if (!mid) return;
+        if (e._chiDropHandled || e.target.closest('.tl-track-lane')) return;
+        const activeDrag = this._activeBinDrag;
+        const mid = e.dataTransfer.getData('text/grainrad-media') || (activeDrag?.kind === 'media' ? activeDrag.id : '');
+        const cid = e.dataTransfer.getData('text/chi-comp') || (activeDrag?.kind === 'comp' ? activeDrag.id : '');
+        this._activeBinDrag = null;
+        if (!mid && !cid) return;
+        e._chiDropHandled = true;
         e.preventDefault();
+        e.stopPropagation();
+        const cssZoom = parseFloat(document.documentElement.style.zoom) || 1;
+        const originLeft = rulerVp ? rulerVp.getBoundingClientRect().left : (scroll.getBoundingClientRect().left + HEADER_W * cssZoom);
+        const dropX = Math.max(0, (e.clientX - originLeft) / cssZoom + scroll.scrollLeft);
+        const dropSec = Math.max(0, dropX / this.pxPerSec);
+        if (cid && typeof this.addCompAsLayer === 'function') {
+          this.addCompAsLayer(cid, this.computeSnap(dropSec).time);
+          return;
+        }
         const m = this.mediaBin.find((x) => x.id === mid);
         if (!m) return;
-        const rect = scroll.getBoundingClientRect();
-        const dropX = Math.max(0, e.clientX - rect.left + scroll.scrollLeft - HEADER_W);
-        const dropSec = Math.max(0, dropX / this.pxPerSec);
         this.addClipFromMedia(m, null, this.computeSnap(dropSec).time);
       };
 
@@ -11391,6 +11495,10 @@
             this.deleteMarker(mk.id);
             return;
           }
+          if (e.button === 1) {
+            startTimelinePan(e);
+            return;
+          }
         }
         if (e.button !== 0) return;
         // Dragging the Duration end bar OR Shift+Dragging on ruler seconds adjusts Comp Duration live!
@@ -11481,6 +11589,12 @@
               dropLine.style.top = `${Math.max(0, lineY - 1)}px`;
             }
           }
+          return;
+        }
+        if (this._tlPan) {
+          const p = this._tlPan;
+          scroll.scrollLeft = Math.max(0, p.origScrollL - (e.clientX - p.startX) / p.zoom);
+          scroll.scrollTop = Math.max(0, p.origScrollT - (e.clientY - p.startY) / p.zoom);
           return;
         }
         if (this._panningMonitor) {
@@ -11782,6 +11896,10 @@
               }
             }
           }
+        }
+        if (this._tlPan) {
+          this._tlPan = null;
+          scroll.classList.remove('tl-panning');
         }
         if (this._panningMonitor) {
           this._panningMonitor = null;
@@ -12194,7 +12312,7 @@
       list.querySelectorAll('.tl-track-lane').forEach((lane) => {
         const trackId = lane.dataset.laneTrack;
         lane.ondragover = (e) => {
-          if (e.dataTransfer.types.includes('text/grainrad-media')) {
+          if (e.dataTransfer.types.includes('text/grainrad-media') || e.dataTransfer.types.includes('text/chi-comp')) {
             e.preventDefault();
             lane.parentElement.classList.add('drag-over');
           }
@@ -12202,13 +12320,24 @@
         lane.ondragleave = () => lane.parentElement.classList.remove('drag-over');
         lane.ondrop = (e) => {
           lane.parentElement.classList.remove('drag-over');
-          const mid = e.dataTransfer.getData('text/grainrad-media');
-          if (!mid) return;
+          if (e._chiDropHandled) return;
+          const activeDrag = this._activeBinDrag;
+          const mid = e.dataTransfer.getData('text/grainrad-media') || (activeDrag?.kind === 'media' ? activeDrag.id : '');
+          const cid = e.dataTransfer.getData('text/chi-comp') || (activeDrag?.kind === 'comp' ? activeDrag.id : '');
+          this._activeBinDrag = null;
+          if (!mid && !cid) return;
+          e._chiDropHandled = true;
           e.preventDefault();
+          e.stopPropagation();
+          const cssZoom = parseFloat(document.documentElement.style.zoom) || 1;
+          const rect = lane.getBoundingClientRect();
+          const dropSec = Math.max(0, ((e.clientX - rect.left) / cssZoom) / this.pxPerSec);
+          if (cid && typeof this.addCompAsLayer === 'function') {
+            this.addCompAsLayer(cid, this.computeSnap(dropSec).time);
+            return;
+          }
           const m = this.mediaBin.find((x) => x.id === mid);
           if (!m) return;
-          const rect = lane.getBoundingClientRect();
-          const dropSec = Math.max(0, (e.clientX - rect.left) / this.pxPerSec);
           this.addClipFromMedia(m, trackId, this.computeSnap(dropSec).time);
         };
         lane.onmousedown = (e) => {

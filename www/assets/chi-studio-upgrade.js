@@ -1565,6 +1565,8 @@
       };
       list.ondrop = (e) => {
         if (e.target.closest('.chi-bin-folder')) return;
+        const activeDrag = this._activeBinDrag;
+        this._activeBinDrag = null;
         const multiRaw = e.dataTransfer.getData('application/x-chi-bin-items');
         if (multiRaw) {
           try {
@@ -1577,8 +1579,8 @@
             }
           } catch {}
         }
-        const mid = e.dataTransfer.getData('text/grainrad-media');
-        const cid = e.dataTransfer.getData('text/chi-comp');
+        const mid = e.dataTransfer.getData('text/grainrad-media') || (activeDrag?.kind === 'media' ? activeDrag.id : '');
+        const cid = e.dataTransfer.getData('text/chi-comp') || (activeDrag?.kind === 'comp' ? activeDrag.id : '');
         if (mid) { e.preventDefault(); this.moveBinItemToFolder('media', mid, null); }
         else if (cid) { e.preventDefault(); this.moveBinItemToFolder('comp', cid, null); }
       };
@@ -1646,6 +1648,8 @@
           e.preventDefault();
           e.stopPropagation();
           row.classList.remove('drag-over');
+          const activeDrag = this._activeBinDrag;
+          this._activeBinDrag = null;
           const multiRaw = e.dataTransfer.getData('application/x-chi-bin-items');
           if (multiRaw) {
             try {
@@ -1658,8 +1662,8 @@
               }
             } catch {}
           }
-          const mid = e.dataTransfer.getData('text/grainrad-media');
-          const cid = e.dataTransfer.getData('text/chi-comp');
+          const mid = e.dataTransfer.getData('text/grainrad-media') || (activeDrag?.kind === 'media' ? activeDrag.id : '');
+          const cid = e.dataTransfer.getData('text/chi-comp') || (activeDrag?.kind === 'comp' ? activeDrag.id : '');
           if (mid) { fld.collapsed = false; this.moveBinItemToFolder('media', mid, fid); }
           else if (cid) { fld.collapsed = false; this.moveBinItemToFolder('comp', cid, fid); }
         };
@@ -1729,12 +1733,16 @@
         });
         row.ondragstart = (e) => {
           if (e.target.tagName === 'INPUT') { e.preventDefault(); return; }
+          try { e.dataTransfer.clearData(); } catch {}
+          e.dataTransfer.effectAllowed = 'copyMove';
           e.dataTransfer.setData('text/chi-comp', cid);
           const inSel = this.selectedCompIds?.has?.(cid);
           const mediaIds = inSel ? [...(this.selectedMediaIds || [])] : [];
           const compIds = inSel ? [...(this.selectedCompIds || [])] : [cid];
+          this._activeBinDrag = { kind: 'comp', id: cid, mediaIds, compIds };
           e.dataTransfer.setData('application/x-chi-bin-items', JSON.stringify({ mediaIds, compIds }));
         };
+        row.ondragend = () => { this._activeBinDrag = null; };
         row.querySelector('[data-nest-comp]')?.addEventListener('click', (e) => {
           e.stopPropagation();
           e.currentTarget.blur();
@@ -1819,12 +1827,16 @@
         };
         row.ondragstart = (e) => {
           if (e.target.tagName === 'INPUT') { e.preventDefault(); return; }
+          try { e.dataTransfer.clearData(); } catch {}
+          e.dataTransfer.effectAllowed = 'copyMove';
           e.dataTransfer.setData('text/grainrad-media', mid);
           const inSel = this.selectedMediaIds?.has?.(mid);
           const mediaIds = inSel ? [...(this.selectedMediaIds || [])] : [mid];
           const compIds = inSel ? [...(this.selectedCompIds || [])] : [];
+          this._activeBinDrag = { kind: 'media', id: mid, mediaIds, compIds };
           e.dataTransfer.setData('application/x-chi-bin-items', JSON.stringify({ mediaIds, compIds }));
         };
+        row.ondragend = () => { this._activeBinDrag = null; };
         row.ondblclick = (e) => {
           if (e.target.closest('.tl-bin-name, input, button')) return;
           const m = this.mediaBin.find((x) => x.id === mid);
@@ -2256,23 +2268,8 @@
       const newTlFldBtn = document.getElementById('chi-tl-new-folder');
       if (newTlFldBtn) newTlFldBtn.onclick = (e) => { e.currentTarget.blur(); tl.addTimelineFolder(); };
 
-      const scroll = document.getElementById('tl-tracks-scroll');
-      if (scroll && !scroll._chiCompDropWired) {
-        scroll._chiCompDropWired = true;
-        scroll.addEventListener('dragover', (e) => {
-          if (e.dataTransfer.types.includes('text/chi-comp')) e.preventDefault();
-        });
-        scroll.addEventListener('drop', (e) => {
-          const cid = e.dataTransfer.getData('text/chi-comp');
-          if (!cid) return;
-          e.preventDefault();
-          e.stopPropagation();
-          const rect = scroll.getBoundingClientRect();
-          const dropX = Math.max(0, e.clientX - rect.left + scroll.scrollLeft - 356);
-          const dropSec = Math.max(0, dropX / tl.pxPerSec);
-          tl.addCompAsLayer(cid, tl.computeSnap(dropSec).time);
-        });
-      }
+      // Note: Media & Comp drag-and-drop onto #tl-tracks-scroll / .tl-track-lane is handled centrally
+      // in timeline-studio.js (scroll.ondrop + lane.ondrop) so each drop inserts exactly one clip at exact cursor time!
     };
 
     // Media Bin Comp & Multi-Item Selection + Clean Comp Deletion
