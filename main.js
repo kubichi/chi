@@ -3,6 +3,8 @@ const path = require('path');
 const http = require('http');
 const fs = require('fs');
 const os = require('os');
+const crypto = require('crypto');
+const zlib = require('zlib');
 const { spawn, execFile } = require('child_process');
 
 // Persistent Crash & Bug Logger -> chi-log.txt next to chi.exe (fallback: userData)
@@ -1019,6 +1021,21 @@ function startServer(callback) {
           } catch {}
           return sendJson(res, 200, { ok: true, path: CHI_LOG_FILE });
         }
+        if (req.method === 'GET' && cleanUrl === '/api/chi/export-done-sound') {
+          const candidates = [
+            'C:\\Windows\\Media\\Windows Notify System Generic.wav',
+            'C:\\Windows\\Media\\Windows Notify.wav',
+            'C:\\Windows\\Media\\ding.wav',
+          ];
+          const hit = candidates.find((p) => { try { return fs.existsSync(p); } catch { return false; } });
+          if (!hit) { res.writeHead(204); res.end(); return; }
+          try {
+            const buf = fs.readFileSync(hit);
+            res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': buf.length, 'Cache-Control': 'max-age=86400' });
+            res.end(buf);
+          } catch { res.writeHead(204); res.end(); }
+          return;
+        }
         if (req.method === 'GET' && cleanUrl === '/api/chi/recent') {
           const items = loadRecentProjects().map((it) => ({
             ...it,
@@ -1098,7 +1115,7 @@ function startServer(callback) {
           const p = pendingProjectPath;
           pendingProjectPath = null;
           if (p && fs.existsSync(p)) {
-            const content = resolveRelativeProjectMedia(fs.readFileSync(p, 'utf8'), p);
+            const content = readChiProjectFile(p);
             addRecentProject(p);
             return sendJson(res, 200, { path: p, content });
           }
@@ -1110,7 +1127,7 @@ function startServer(callback) {
           if (!p || !fs.existsSync(p)) {
             return sendJson(res, 404, { ok: false, error: 'Project file not found' });
           }
-          const content = resolveRelativeProjectMedia(fs.readFileSync(p, 'utf8'), p);
+          const content = readChiProjectFile(p);
           addRecentProject(p);
           return sendJson(res, 200, { ok: true, path: p, content });
         }
@@ -1151,7 +1168,7 @@ function startServer(callback) {
             if (!picked.length) return { cancelled: true, path: null, content: null, files: [] };
             const files = picked.map((p) => {
               try {
-                const content = resolveRelativeProjectMedia(fs.readFileSync(p, 'utf8'), p);
+                const content = readChiProjectFile(p);
                 addRecentProject(p);
                 return { path: p, content };
               } catch { return null; }
@@ -1174,6 +1191,27 @@ function startServer(callback) {
         if (req.method === 'POST' && cleanUrl === '/api/project/collect') {
           const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
           const resData = collectProjectFiles(body);
+          return sendJson(res, resData.ok ? 200 : 400, resData);
+        }
+        if (req.method === 'POST' && cleanUrl === '/api/project/package') {
+          const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+          let outPath = body.outPath ? String(body.outPath).trim() : null;
+          if (!outPath) {
+            const rawName = sanitizeSeg(String(body.projectName || 'ChiProject').replace(/\.chi$/i, ''));
+            const startDir = body.sourceProjectPath ? path.dirname(String(body.sourceProjectPath)) : app.getPath('desktop');
+            outPath = await withDialogLock('project-package', async () => {
+              const dlg = await dialog.showSaveDialog(mainWindow, {
+                title: 'Package Project (.chi with Footage)',
+                defaultPath: path.join(startDir, `${rawName}.chi`),
+                filters: [{ name: 'Chi Packaged Project (*.chi)', extensions: ['chi'] }]
+              });
+              return (!dlg || dlg.canceled || !dlg.filePath) ? null : dlg.filePath;
+            }, () => null);
+            if (!outPath) return sendJson(res, 200, { ok: false, cancelled: true });
+          }
+          if (!/\.chi$/i.test(outPath)) outPath += '.chi';
+          const resData = packageProjectZip({ ...body, outPath });
+          if (resData.ok) addRecentProject(outPath);
           return sendJson(res, resData.ok ? 200 : 400, resData);
         }
 
@@ -1534,6 +1572,402 @@ function resolveRelativeProjectMedia(rawContent, projectFilePath) {
 
 function sanitizeSeg(s) {
   return String(s || 'item').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim() || 'item';
+}
+
+// ============================================================================
+// Pure-Node Streaming ZIP (.chi Package) Writer (STORE) & Reader (STORE/DEFLATE)
+// ============================================================================
+const CHI_CRC32_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function chiCrc32Update(crc, buf, len = buf.length) {
+  let c = (crc ^ 0xffffffff) >>> 0;
+  for (let i = 0; i < len; i++) {
+    c = (CHI_CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8)) >>> 0;
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function chiDosDateTime(date = new Date()) {
+  const yr = Math.max(1980, Math.min(2107, date.getFullYear()));
+  const dosDate = (((yr - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate()) & 0xffff;
+  const dosTime = ((date.getHours() << 11) | (date.getMinutes() << 5) | (date.getSeconds() >> 1)) & 0xffff;
+  return { dosDate, dosTime };
+}
+
+function isChiZipFile(filePath) {
+  let fd = -1;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const hdr = Buffer.alloc(4);
+    const n = fs.readSync(fd, hdr, 0, 4, 0);
+    return n >= 4 && hdr[0] === 0x50 && hdr[1] === 0x4b && (hdr[2] === 0x03 || hdr[2] === 0x05 || hdr[2] === 0x07);
+  } catch {
+    return false;
+  } finally {
+    if (fd >= 0) try { fs.closeSync(fd); } catch {}
+  }
+}
+
+function writeStoreZip(outPath, entries) {
+  // entries: [{ name: 'forward/slash', filePath?: string, data?: Buffer }]
+  const tmpPath = `${outPath}.tmp-${process.pid}-${Date.now()}`;
+  const outFd = fs.openSync(tmpPath, 'w');
+  const CHUNK = 4 * 1024 * 1024;
+  const ioBuf = Buffer.allocUnsafe(CHUNK);
+  const centralRecs = [];
+  let offset = 0;
+  const { dosDate, dosTime } = chiDosDateTime();
+
+  try {
+    for (const entry of entries) {
+      const zipName = String(entry.name || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!zipName) continue;
+      const nameBuf = Buffer.from(zipName, 'utf8');
+      let size = 0;
+      let crc = 0;
+
+      if (entry.data !== undefined) {
+        const dBuf = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data);
+        size = dBuf.length;
+        crc = chiCrc32Update(0, dBuf, dBuf.length);
+      } else if (entry.filePath) {
+        const st = fs.statSync(entry.filePath);
+        size = st.size;
+        if (size > 0xffffffff) {
+          throw new Error(`File exceeds 4GB ZIP32 limit: ${path.basename(entry.filePath)}`);
+        }
+        const sFd = fs.openSync(entry.filePath, 'r');
+        try {
+          let pos = 0;
+          while (pos < size) {
+            const toRead = Math.min(CHUNK, size - pos);
+            const got = fs.readSync(sFd, ioBuf, 0, toRead, pos);
+            if (got <= 0) break;
+            crc = chiCrc32Update(crc, ioBuf, got);
+            pos += got;
+          }
+        } finally {
+          fs.closeSync(sFd);
+        }
+      }
+
+      if (offset + 30 + nameBuf.length + size > 0xffffffff) {
+        throw new Error('Packaged .chi archive exceeds 4GB ZIP32 limit');
+      }
+
+      const lfh = Buffer.alloc(30);
+      lfh.writeUInt32LE(0x04034b50, 0); // local file header sig
+      lfh.writeUInt16LE(20, 4);         // version needed (2.0)
+      lfh.writeUInt16LE(0x0800, 6);     // UTF-8 filename flag
+      lfh.writeUInt16LE(0, 8);          // method 0 = STORE
+      lfh.writeUInt16LE(dosTime, 10);
+      lfh.writeUInt16LE(dosDate, 12);
+      lfh.writeUInt32LE(crc >>> 0, 14);
+      lfh.writeUInt32LE(size >>> 0, 18);
+      lfh.writeUInt32LE(size >>> 0, 22);
+      lfh.writeUInt16LE(nameBuf.length, 26);
+      lfh.writeUInt16LE(0, 28);
+
+      const localHeaderOffset = offset;
+      fs.writeSync(outFd, lfh, 0, lfh.length, offset);
+      offset += lfh.length;
+      fs.writeSync(outFd, nameBuf, 0, nameBuf.length, offset);
+      offset += nameBuf.length;
+
+      if (entry.data !== undefined) {
+        const dBuf = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data);
+        if (dBuf.length > 0) {
+          fs.writeSync(outFd, dBuf, 0, dBuf.length, offset);
+          offset += dBuf.length;
+        }
+      } else if (entry.filePath && size > 0) {
+        const sFd = fs.openSync(entry.filePath, 'r');
+        try {
+          let pos = 0;
+          while (pos < size) {
+            const toRead = Math.min(CHUNK, size - pos);
+            const got = fs.readSync(sFd, ioBuf, 0, toRead, pos);
+            if (got <= 0) break;
+            fs.writeSync(outFd, ioBuf, 0, got, offset);
+            offset += got;
+            pos += got;
+          }
+        } finally {
+          fs.closeSync(sFd);
+        }
+      }
+
+      centralRecs.push({ nameBuf, crc: crc >>> 0, size: size >>> 0, localHeaderOffset });
+    }
+
+    const cdOffset = offset;
+    let cdSize = 0;
+    for (const rec of centralRecs) {
+      const cdh = Buffer.alloc(46);
+      cdh.writeUInt32LE(0x02014b50, 0);
+      cdh.writeUInt16LE(20, 4);
+      cdh.writeUInt16LE(20, 6);
+      cdh.writeUInt16LE(0x0800, 8);
+      cdh.writeUInt16LE(0, 10);
+      cdh.writeUInt16LE(dosTime, 12);
+      cdh.writeUInt16LE(dosDate, 14);
+      cdh.writeUInt32LE(rec.crc, 16);
+      cdh.writeUInt32LE(rec.size, 20);
+      cdh.writeUInt32LE(rec.size, 24);
+      cdh.writeUInt16LE(rec.nameBuf.length, 28);
+      cdh.writeUInt16LE(0, 30);
+      cdh.writeUInt16LE(0, 32);
+      cdh.writeUInt16LE(0, 34);
+      cdh.writeUInt16LE(0, 36);
+      cdh.writeUInt32LE(0, 38);
+      cdh.writeUInt32LE(rec.localHeaderOffset >>> 0, 42);
+      fs.writeSync(outFd, cdh, 0, cdh.length, offset);
+      offset += cdh.length;
+      cdSize += cdh.length;
+      fs.writeSync(outFd, rec.nameBuf, 0, rec.nameBuf.length, offset);
+      offset += rec.nameBuf.length;
+      cdSize += rec.nameBuf.length;
+    }
+
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(0, 4);
+    eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(centralRecs.length, 8);
+    eocd.writeUInt16LE(centralRecs.length, 10);
+    eocd.writeUInt32LE(cdSize >>> 0, 12);
+    eocd.writeUInt32LE(cdOffset >>> 0, 16);
+    eocd.writeUInt16LE(0, 20);
+    fs.writeSync(outFd, eocd, 0, eocd.length, offset);
+    fs.fsyncSync(outFd);
+    fs.closeSync(outFd);
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    if (fs.existsSync(outPath)) {
+      try { fs.unlinkSync(outPath); } catch {}
+    }
+    fs.renameSync(tmpPath, outPath);
+    return offset + eocd.length;
+  } catch (err) {
+    try { fs.closeSync(outFd); } catch {}
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+}
+
+function extractZipArchive(zipPath, destDir) {
+  const st = fs.statSync(zipPath);
+  const fileSize = st.size;
+  const fd = fs.openSync(zipPath, 'r');
+  try {
+    const tailLen = Math.min(fileSize, 65557);
+    const tailBuf = Buffer.allocUnsafe(tailLen);
+    fs.readSync(fd, tailBuf, 0, tailLen, fileSize - tailLen);
+    let eocdPos = -1;
+    for (let i = tailLen - 22; i >= 0; i--) {
+      if (tailBuf.readUInt32LE(i) === 0x06054b50) { eocdPos = i; break; }
+    }
+    if (eocdPos < 0) throw new Error('Invalid .chi ZIP archive (missing EOCD)');
+    const cdCount = tailBuf.readUInt16LE(eocdPos + 10);
+    const cdSize = tailBuf.readUInt32LE(eocdPos + 12);
+    const cdOffset = tailBuf.readUInt32LE(eocdPos + 16);
+    const cdBuf = Buffer.allocUnsafe(cdSize);
+    fs.readSync(fd, cdBuf, 0, cdSize, cdOffset);
+
+    const destResolved = path.resolve(destDir);
+    fs.mkdirSync(destResolved, { recursive: true });
+    const CHUNK = 4 * 1024 * 1024;
+    const ioBuf = Buffer.allocUnsafe(CHUNK);
+    const lfh = Buffer.alloc(30);
+
+    let p = 0;
+    for (let idx = 0; idx < cdCount && p + 46 <= cdBuf.length; idx++) {
+      if (cdBuf.readUInt32LE(p) !== 0x02014b50) break;
+      const method = cdBuf.readUInt16LE(p + 10);
+      const compSize = cdBuf.readUInt32LE(p + 20);
+      const nameLen = cdBuf.readUInt16LE(p + 28);
+      const extraLen = cdBuf.readUInt16LE(p + 30);
+      const commentLen = cdBuf.readUInt16LE(p + 32);
+      const localOffset = cdBuf.readUInt32LE(p + 42);
+      const rawName = cdBuf.slice(p + 46, p + 46 + nameLen).toString('utf8');
+      p += 46 + nameLen + extraLen + commentLen;
+
+      if (!rawName || rawName.endsWith('/')) continue;
+      // Zip-slip guard: reject absolute paths and .. segments
+      const cleanRel = rawName.replace(/\\/g, '/').replace(/^\/+/, '');
+      if (cleanRel.includes('..') || /^[A-Za-z]:/.test(cleanRel)) continue;
+      const outFile = path.resolve(destResolved, cleanRel);
+      if (!outFile.startsWith(destResolved + path.sep) && outFile !== destResolved) continue;
+
+      fs.readSync(fd, lfh, 0, 30, localOffset);
+      if (lfh.readUInt32LE(0) !== 0x04034b50) continue;
+      const lfhNameLen = lfh.readUInt16LE(26);
+      const lfhExtraLen = lfh.readUInt16LE(28);
+      const dataOffset = localOffset + 30 + lfhNameLen + lfhExtraLen;
+
+      fs.mkdirSync(path.dirname(outFile), { recursive: true });
+      if (method === 0) {
+        const wFd = fs.openSync(outFile, 'w');
+        try {
+          let rem = compSize;
+          let pos = dataOffset;
+          while (rem > 0) {
+            const toRead = Math.min(CHUNK, rem);
+            const got = fs.readSync(fd, ioBuf, 0, toRead, pos);
+            if (got <= 0) break;
+            fs.writeSync(wFd, ioBuf, 0, got, pos - dataOffset);
+            pos += got;
+            rem -= got;
+          }
+        } finally {
+          fs.closeSync(wFd);
+        }
+      } else if (method === 8) {
+        const compBuf = Buffer.allocUnsafe(compSize);
+        fs.readSync(fd, compBuf, 0, compSize, dataOffset);
+        const raw = zlib.inflateRawSync(compBuf);
+        fs.writeFileSync(outFile, raw);
+      } else {
+        throw new Error(`Unsupported ZIP compression method ${method} for ${cleanRel}`);
+      }
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readChiProjectFile(filePath) {
+  if (!isChiZipFile(filePath)) {
+    return resolveRelativeProjectMedia(fs.readFileSync(filePath, 'utf8'), filePath);
+  }
+  const st = fs.statSync(filePath);
+  const key = crypto.createHash('sha1').update(`${path.resolve(filePath)}|${st.size}|${Math.floor(st.mtimeMs)}`).digest('hex').slice(0, 12);
+  const localBase = process.env.LOCALAPPDATA || app.getPath('userData');
+  const extractDir = path.join(localBase, 'chi', 'opened_projects', key);
+  const markerPath = path.join(extractDir, '.chi_extracted');
+  const projJsonPath = path.join(extractDir, 'project.json');
+  if (!fs.existsSync(markerPath) || !fs.existsSync(projJsonPath)) {
+    extractZipArchive(filePath, extractDir);
+    try { fs.writeFileSync(markerPath, JSON.stringify({ source: filePath, extractedAt: new Date().toISOString() }), 'utf8'); } catch {}
+  }
+  let targetJson = projJsonPath;
+  if (!fs.existsSync(targetJson)) {
+    // Fallback: look for first *.json or *.chi inside extract root
+    const found = fs.readdirSync(extractDir).find((f) => f === 'project.json' || /\.(chi|json)$/i.test(f));
+    if (!found) throw new Error('Packaged .chi archive does not contain project.json');
+    targetJson = path.join(extractDir, found);
+  }
+  const raw = fs.readFileSync(targetJson, 'utf8');
+  return resolveRelativeProjectMedia(raw, targetJson);
+}
+
+function packageProjectZip(body) {
+  try {
+    const outPath = String(body.outPath || '').trim();
+    if (!outPath) return { ok: false, error: 'Missing output .chi path' };
+    const scope = String(body.scope || 'all');
+    const sourceBaseDir = body.sourceProjectPath ? path.dirname(String(body.sourceProjectPath)) : null;
+    const proj = typeof body.projectData === 'string' ? JSON.parse(body.projectData) : JSON.parse(JSON.stringify(body.projectData || {}));
+    if (!proj || typeof proj !== 'object') return { ok: false, error: 'Invalid project payload' };
+
+    const allMedia = Array.isArray(proj.mediaBin) ? proj.mediaBin : [];
+    const usedIds = new Set();
+    const visitClips = (clips) => {
+      if (!Array.isArray(clips)) return;
+      for (const c of clips) if (c && c.mediaId) usedIds.add(c.mediaId);
+    };
+    visitClips(proj.clips);
+    if (proj._rootCompStash?.clips) visitClips(proj._rootCompStash.clips);
+    for (const pc of (proj.preComps || [])) visitClips(pc?.clips);
+
+    const folderMap = new Map();
+    for (const f of (proj.binFolders || [])) {
+      if (f && f.id) folderMap.set(f.id, f);
+    }
+    const buildFolderRel = (fid) => {
+      const parts = [];
+      let cur = fid, guard = 0;
+      while (cur && folderMap.has(cur) && guard++ < 10) {
+        const f = folderMap.get(cur);
+        parts.unshift(sanitizeSeg(f.name || 'Folder'));
+        cur = f.parentId || null;
+      }
+      return parts;
+    };
+
+    const entries = [];
+    const seenZipNames = new Set();
+    const packaged = [];
+    const missing = [];
+
+    for (const m of allMedia) {
+      if (!m || !m.path) continue;
+      if (scope === 'all_comps' && !usedIds.has(m.id)) continue;
+      let absSrc = String(m.path);
+      if (!path.isAbsolute(absSrc) && sourceBaseDir) {
+        absSrc = path.resolve(sourceBaseDir, absSrc);
+      }
+      if (!fs.existsSync(absSrc)) {
+        missing.push({ name: m.name || path.basename(absSrc), path: absSrc });
+        continue;
+      }
+      const relParts = buildFolderRel(m.folderId);
+      const parsed = path.parse(absSrc);
+      let fileName = sanitizeSeg(parsed.name) + parsed.ext;
+      let zipRel = ['(Footage)', ...relParts, fileName].join('/');
+      let dup = 2;
+      while (seenZipNames.has(zipRel.toLowerCase())) {
+        fileName = `${sanitizeSeg(parsed.name)}_${dup}${parsed.ext}`;
+        zipRel = ['(Footage)', ...relParts, fileName].join('/');
+        dup++;
+      }
+      seenZipNames.add(zipRel.toLowerCase());
+      entries.push({ name: zipRel, filePath: absSrc });
+      let sz = 0;
+      try { sz = fs.statSync(absSrc).size; } catch {}
+
+      // Include sibling .mtl file alongside .obj 3D models
+      if (/\.obj$/i.test(absSrc)) {
+        const mtlSrc = absSrc.replace(/\.obj$/i, '.mtl');
+        if (fs.existsSync(mtlSrc)) {
+          const mtlRel = zipRel.replace(/\.obj$/i, '.mtl');
+          if (!seenZipNames.has(mtlRel.toLowerCase())) {
+            seenZipNames.add(mtlRel.toLowerCase());
+            entries.push({ name: mtlRel, filePath: mtlSrc });
+          }
+        }
+      }
+
+      m.path = zipRel;
+      m.url = null;
+      packaged.push({ name: m.name || fileName, relPath: zipRel, bytes: sz });
+    }
+
+    proj.savedAt = new Date().toISOString();
+    proj.packaged = true;
+    proj.packagedAt = proj.savedAt;
+    entries.unshift({ name: 'project.json', data: Buffer.from(JSON.stringify(proj, null, 2), 'utf8') });
+
+    const archiveBytes = writeStoreZip(outPath, entries);
+    appendChiLog('INFO', 'package', `Packaged ${packaged.length} file(s) into ${outPath} (${archiveBytes} bytes)`);
+    return {
+      ok: true,
+      outPath,
+      packagedCount: packaged.length,
+      missingCount: missing.length,
+      archiveBytes,
+    };
+  } catch (err) {
+    appendChiLog('ERROR', 'package', err?.message || String(err));
+    return { ok: false, error: err?.message || String(err) };
+  }
 }
 
 function collectProjectFiles(body) {

@@ -1256,10 +1256,10 @@
 
       this.timeDisplayMode = 'timecode'; // 'timecode' | 'frames' (Ctrl+Click clock to toggle!)
       this.tlColumnMode = 'switches';    // 'switches' | 'modes' (F4 or footer toggle!)
-      this.tlShowSwitches = true;
+      this.tlShowSwitches = false;
       this.tlShowModes = false;
       this.tlShowMatte = false;
-      this.tlShowParent = true;
+      this.tlShowParent = false;
       this._importDialogOpen = false;
       this._importCooldownUntil = 0;
       this._lastBrowsePickFromDock = false;
@@ -1568,7 +1568,7 @@
                   <option value="0.3333">Third (1/3)</option>
                   <option value="0.25">Quarter (1/4)</option>
                 </select>
-                <select id="tl-comp-fps" class="tl-select" title="Composition FPS">
+                <select id="tl-comp-fps" class="tl-select" style="display:none;" title="Composition FPS">
                   <option value="24">24 fps</option>
                   <option value="30" selected>30 fps</option>
                   <option value="60">60 fps</option>
@@ -1590,7 +1590,7 @@
                 </select>
                 <button type="button" id="chi-3d-grid-btn" class="tl-btn icon active" style="display:none; width:24px; height:24px;" title="Toggle 3D Floor Grid"><i class="ph ph-grid-four"></i></button>
                 <button type="button" id="chi-btn-3d-mode" class="tl-btn chi-3d-mode-toggle" title="Switch 2D / Advanced 3D Mode"><i class="ph ph-cube"></i><span>3D</span></button>
-                <span id="chi-render-ms" class="chi-render-ms" title="Live Frame Render Time (ms)"><i class="ph ph-timer"></i><span>0.0 ms</span></span>
+                <span id="chi-render-ms" class="chi-render-ms" title="Live Frame Render Time (ms)"><span>0.0 ms</span></span>
                 <span id="tl-monitor-zoom-readout" style="font-size:10px; color:var(--tl-text); font-variant-numeric:tabular-nums;">Fit · 960x540</span>
               </div>
             </div>
@@ -8276,29 +8276,55 @@
       let sh = 0;
 
       if (clip.kind === 'video') {
-        const v = this.ensureClipMediaElement(clip);
-        const meta = this.clipSeekMeta.get(clip.id);
-        if (v && v.readyState >= 2 && v.videoWidth > 0) {
-          srcEl = v;
-          sw = v.videoWidth;
-          sh = v.videoHeight;
-          // Only save clean fallback frame when paused/scrubbing and not mid-seek (never during playback, export, or background pre-caching!)
-          if (meta && !v.seeking && !this.isPlaying && !this._isBgCachingRender && !this._isExporting) {
-            if (!meta.lastFrameCanvas) meta.lastFrameCanvas = document.createElement('canvas');
-            if (meta.lastFrameCanvas.width !== w || meta.lastFrameCanvas.height !== h) {
-              meta.lastFrameCanvas.width = w;
-              meta.lastFrameCanvas.height = h;
+        const effRev = Boolean(this._renderEffectiveReversed) !== Boolean(clip.reversed);
+        if (this.chiEngine?.shouldUseRustVideo ? this.chiEngine.shouldUseRustVideo(clip, effRev) : (effRev && this.chiEngine?.canServeRustReverse?.(clip))) {
+          const speed = clamp(clip.speed || 1, 0.1, 8.0);
+          const maxSrc = Math.max(0.05, clip.sourceDuration || 3600);
+          const rawSrcT = clip.freezeFrame
+            ? (clip.freezeTime ?? clip.trimIn ?? 0)
+            : (clip.reversed
+              ? ((clip.trimIn || 0) + Math.max(0, clip.duration - localT) * speed)
+              : ((clip.trimIn || 0) + localT * speed));
+          const srcT = clamp(rawSrcT, 0, Math.max(0, maxSrc - 0.02));
+          const bmp = this.chiEngine.tryGetRustVideoFrame(clip, srcT, w, h, effRev ? -1 : 1);
+          if (bmp) {
+            srcEl = bmp;
+            sw = bmp.width;
+            sh = bmp.height;
+          } else {
+            this._rustRevFrameMiss = true;
+            const meta = this.clipSeekMeta.get(clip.id);
+            if (meta && meta.lastFrameCanvas && !this._isExporting) {
+              ctx.drawImage(meta.lastFrameCanvas, 0, 0, w, h);
+              return this.layerCanvas;
             }
-            const fit = Math.min(w / sw, h / sh);
-            const dw = sw * fit;
-            const dh = sh * fit;
-            const lc = meta.lastFrameCanvas.getContext('2d');
-            lc.clearRect(0, 0, w, h);
-            lc.drawImage(v, (w - dw) / 2, (h - dh) / 2, dw, dh);
+            return null;
           }
-        } else if (meta && meta.lastFrameCanvas && !this._isExporting) {
-          ctx.drawImage(meta.lastFrameCanvas, 0, 0, w, h);
-          return this.layerCanvas;
+        } else {
+          const v = this.ensureClipMediaElement(clip);
+          const meta = this.clipSeekMeta.get(clip.id);
+          if (v && v.readyState >= 2 && v.videoWidth > 0) {
+            srcEl = v;
+            sw = v.videoWidth;
+            sh = v.videoHeight;
+            // Only save clean fallback frame when paused/scrubbing and not mid-seek (never during playback, export, or background pre-caching!)
+            if (meta && !v.seeking && !this.isPlaying && !this._isBgCachingRender && !this._isExporting) {
+              if (!meta.lastFrameCanvas) meta.lastFrameCanvas = document.createElement('canvas');
+              if (meta.lastFrameCanvas.width !== w || meta.lastFrameCanvas.height !== h) {
+                meta.lastFrameCanvas.width = w;
+                meta.lastFrameCanvas.height = h;
+              }
+              const fit = Math.min(w / sw, h / sh);
+              const dw = sw * fit;
+              const dh = sh * fit;
+              const lc = meta.lastFrameCanvas.getContext('2d');
+              lc.clearRect(0, 0, w, h);
+              lc.drawImage(v, (w - dw) / 2, (h - dh) / 2, dw, dh);
+            }
+          } else if (meta && meta.lastFrameCanvas && !this._isExporting) {
+            ctx.drawImage(meta.lastFrameCanvas, 0, 0, w, h);
+            return this.layerCanvas;
+          }
         }
       } else if (clip.kind === 'image' || clip.kind === 'paint') {
         const el = this.mediaElements.get(clip.mediaId);
@@ -8537,9 +8563,9 @@
       this._playAudioWatchStartCtxT = ctx.currentTime;
 
       const scheduleAt = (startCompT) => {
-        if (myGen !== this._audioPlayGen || !this.isPlaying || this._aeCachingPass) return;
+        if (myGen !== this._audioPlayGen || !this.isPlaying || (this._aeCachingPass && !this._aeAudioAllowed)) return;
         if (this._audioMasterGain) {
-          try { this._audioMasterGain.gain.value = 1.0; } catch {}
+          try { this._audioMasterGain.gain.value = this._aeCachingPass ? (this._aeAudioGainTarget ?? 1.0) : 1.0; } catch {}
         }
         const nowCtx = ctx.currentTime;
         this._playClockAnchorComp = startCompT;
@@ -8603,7 +8629,7 @@
               src.connect(gain);
               gain.connect(this._audioMasterGain || ctx.destination);
               src.start(nowCtx + delaySec, bufOffset, bufPlayDur);
-              this._webAudioSources.push({ src, gain, clip, tracksArr, absStart, absEnd, parentSpeed, lastVol: delaySec <= 0.001 ? initVol : -1 });
+              this._webAudioSources.push({ src, gain, clip, tracksArr, absStart, absEnd, parentSpeed, baseRate: clipRate * parentSpeed, lastVol: delaySec <= 0.001 ? initVol : -1 });
             } catch {}
           }
         };
@@ -8615,7 +8641,7 @@
       if (ctx.state === 'suspended') {
         // Wait for resume() BEFORE scheduling AudioBufferSourceNodes (prevents silent src.start(0) on suspended context!)
         ctx.resume().then(() => {
-          if (myGen === this._audioPlayGen && this.isPlaying && !this._aeCachingPass) {
+          if (myGen === this._audioPlayGen && this.isPlaying && (!this._aeCachingPass || this._aeAudioAllowed)) {
             scheduleAt(this.playhead);
           }
         }).catch(() => {});
@@ -8678,7 +8704,7 @@
     syncMediaElementsForTime(timeSec, playing, forceSeek = false) {
       const nowMs = performance.now();
 
-      const syncList = (clipsArr, tracksArr, tSec, depth = 0) => {
+      const syncList = (clipsArr, tracksArr, tSec, depth = 0, parentRev = false) => {
         if (!Array.isArray(clipsArr) || depth > 5) return;
         for (const clip of clipsArr) {
           if (clip.kind === 'precomp' && clip.preCompId) {
@@ -8696,7 +8722,7 @@
                   ? ((clip.trimIn || 0) + Math.max(0, clip.duration - localT) * spd)
                   : ((clip.trimIn || 0) + localT * spd));
               const nt = clamp(rawNt, 0, Math.max(0.01, pc.comp?.duration || 3600));
-              syncList(pc.clips, pc.tracks, pcInRange ? nt : -1, depth + 1);
+              syncList(pc.clips, pc.tracks, pcInRange ? nt : -1, depth + 1, Boolean(parentRev) !== Boolean(clip.reversed));
             }
             continue;
           }
@@ -8705,6 +8731,23 @@
           if (!inRange) {
             const existing = this.clipMediaEls.get(clip.id);
             if (existing && !existing.paused) try { existing.pause(); } catch {}
+            continue;
+          }
+          const effRev = Boolean(parentRev) !== Boolean(clip.reversed);
+          if (clip.kind === 'video' && (this.chiEngine?.shouldUseRustVideo ? this.chiEngine.shouldUseRustVideo(clip, effRev) : (effRev && this.chiEngine?.canServeRustReverse?.(clip)))) {
+            const existing = this.clipMediaEls.get(clip.id);
+            if (existing && !existing.paused) try { existing.pause(); } catch {}
+            const speed = clamp(clip.speed || 1, 0.1, 8.0);
+            const localT = clamp(tSec - clip.start, 0, clip.duration);
+            const maxSrc = Math.max(0.05, clip.sourceDuration || 3600);
+            const rawSrcT = clip.freezeFrame
+              ? (clip.freezeTime ?? clip.trimIn ?? 0)
+              : (clip.reversed
+                ? ((clip.trimIn || 0) + Math.max(0, clip.duration - localT) * speed)
+                : ((clip.trimIn || 0) + localT * speed));
+            const srcT = clamp(rawSrcT, 0, Math.max(0, maxSrc - 0.02));
+            const dims = this.getRenderDims(false);
+            this.chiEngine.prefetchRustVideo(clip, srcT, dims.w, dims.h, effRev ? -1 : 1);
             continue;
           }
           const webAudioOwned = this.isClipAudioManagedByWebAudio(clip);
@@ -8820,6 +8863,7 @@
       this._lastRenderedPlayFrame = -1;
       this._aeStepGen = (this._aeStepGen || 0) + 1;
       this._aeStepInFlight = false;
+      this._aeStepNextDuePerf = 0;
       this._aeCachingPass = false;
       this._videosPausedForCache = false;
       this.lastTickTs = performance.now();
@@ -8836,14 +8880,18 @@
       const frameBudget = 1000 / fps;
       const startInCachePass = Math.abs(speed - 1) < 0.001 && eng && this.chiGraphics?.cacheEnabled
         && !eng.isFrameCached(curF)
-        && !eng.isFrameCached(curF + 1)
-        && !eng.isFrameCached(curF + 2)
-        && eng.hasHeavyEffectsAt(this.playhead)
-        && (this._uncachedRenderMs > frameBudget * 0.85 || eng.isDefinitelyHeavyAt?.(this.playhead));
+        && (eng.needsCacheAt ? eng.needsCacheAt(curF) : eng.hasAnyEffectOrCompositeAt(this.playhead));
+      this._aeAudioAllowed = false;
+      this._aeSmoothedStepMs = 0;
+      this._aeAudioRate = 1;
+      this._aeAudioGainTarget = 1;
+      this._aeAudioAnchorComp = this.playhead;
+      this._aeAudioAnchorPerf = performance.now();
       if (!startInCachePass) {
         this.startWebAudioPlayback(this.playhead, speed);
         this.syncMediaElementsForTime(this.playhead, true, true);
       } else {
+        this._aeCachingPass = true;
         this.anchorPlayClock(this.playhead);
       }
     }
@@ -8855,8 +8903,14 @@
       this._aeStepGen = (this._aeStepGen || 0) + 1;
       this._aeStepInFlight = false;
       this._aeCachingPass = false;
+      this._aeAudioAllowed = false;
+      this._aeSmoothedStepMs = 0;
+      this._aeAudioRate = 1;
+      this._aeAudioGainTarget = 1;
+      this._aeStepNextDuePerf = 0;
       this._videosPausedForCache = false;
       this.stopWebAudioPlayback();
+      if (this.drawRuler) this.drawRuler();
       const ws = document.getElementById('tl-workspace');
       if (ws) ws.classList.remove('is-playing');
       const btn = document.getElementById('tl-tr-play');
@@ -8889,6 +8943,10 @@
       const scrubbing = Boolean(opts && opts.scrubbing);
       this._aeStepGen = (this._aeStepGen || 0) + 1;
       this._aeStepInFlight = false;
+      this._lastRenderedPlayFrame = -1;
+      this._aeStepNextDuePerf = 0;
+      this._aeAudioAnchorComp = sec;
+      this._aeAudioAnchorPerf = performance.now();
       this.playhead = clamp(sec, 0, this.comp.duration);
       const fps = Math.max(1, this.comp.fps || 30);
       const curF = Math.max(0, Math.floor(this.playhead * fps + 1e-4));
@@ -9023,74 +9081,144 @@
             const eng = this.chiEngine;
             const curFrame = Math.max(0, Math.floor(this.playhead * fps + 1e-4));
 
-            // AFTER EFFECTS FRAME-ACCURATE SEQUENTIAL CACHING PLAYBACK:
-            // When playing 1x over uncached heavy frames (AM effects / motion blur / 3D / > frameBudget),
-            // step strictly frame-by-frame (f -> f+1 -> f+2) awaiting exact video decode & caching every frame
-            // into a 100% solid contiguous green RAM bar with ZERO skipped frames or choppy jumps!
-            // The instant playback hits cached (green) frames, it switches seamlessly to locked real-time 1x + audio!
-            const hasHeavy = eng && eng.hasHeavyEffectsAt(this.playhead);
-            const curCached = !eng || eng.isFrameCached(curFrame);
-            // Trigger AE sequential cache pass on a stretch of 3+ uncached heavy frames OR a 2-frame uncached tail right before a void gap!
-            const f1Void = Boolean(eng && eng.isFrameVoid?.(curFrame + 1));
-            const f2Void = Boolean(eng && eng.isFrameVoid?.(curFrame + 2));
-            const tailUncached = !curCached && !eng?.isFrameVoid?.(curFrame) && (f1Void || (!eng.isFrameCached(curFrame + 1) && f2Void));
-            const stretchUncached = !curCached && (this._aeCachingPass || tailUncached || (!eng.isFrameCached(curFrame + 1) && !eng.isFrameCached(curFrame + 2)));
-            const useAeSequential = (
-              Math.abs(this.shuttleSpeed - 1) < 0.001 &&
-              eng &&
-              this.chiGraphics?.cacheEnabled &&
-              stretchUncached &&
-              hasHeavy &&
-              (this._uncachedRenderMs > frameBudget * 0.85 || eng.isDefinitelyHeavyAt?.(this.playhead))
-            );
+            // TRUE AFTER EFFECTS NO-SKIP SEQUENTIAL CACHING PLAYBACK:
+            // When playing 1x with RAM Cache enabled, NEVER skip an uncached composited/effected frame to chase realtime!
+            // Scan EVERY frame from (_lastRenderedPlayFrame + 1) up to the Master Clock target; mark void gaps green immediately,
+            // and force strictly sequential frame-by-frame seek -> render -> cache (slowing video & audio cleanly as needed)
+            // until we hit cached (green) frames, then release smoothly to locked 1.0x real-time!
+            const cacheOn = Boolean(eng && this.chiGraphics?.cacheEnabled);
+            const isNormal1x = Math.abs(this.shuttleSpeed - 1) < 0.001;
+            const totalCompFrames = Math.max(1, Math.ceil(Math.max(0.04, this.comp.duration || 1) * fps));
+            let masterNext = (this._aeCachingPass || !cacheOn) ? this.playhead : this.getMasterPlayTime();
+            if (this.shuttleSpeed > 0 && !this._aeCachingPass) masterNext = Math.max(this.playhead, masterNext);
+            const wantNextF = Math.min(totalCompFrames - 1, Math.max(0, Math.floor(masterNext * fps + 1e-4)));
 
-            if (useAeSequential) {
+            let seqFrameIdx = -1;
+            if (isNormal1x && cacheOn) {
+              const getState = eng.getFrameCacheState
+                ? (f) => eng.getFrameCacheState(f)
+                : (f) => ({
+                    isVoid: Boolean(eng.isFrameVoid?.(f)),
+                    needsCache: eng.needsCacheAt ? eng.needsCacheAt(f) : eng.hasAnyEffectOrCompositeAt(f / fps),
+                    isCached: eng.isFrameCached(f),
+                  });
+              const scanStart = this._aeCachingPass
+                ? curFrame
+                : (this._lastRenderedPlayFrame >= 0 && wantNextF > this._lastRenderedPlayFrame
+                    ? this._lastRenderedPlayFrame + 1
+                    : curFrame);
+              const scanEnd = Math.min(totalCompFrames - 1, Math.max(curFrame, wantNextF));
+              for (let sf = scanStart; sf <= scanEnd; sf++) {
+                const st = getState(sf);
+                if (st.isVoid) {
+                  eng.markVoidFrameCached?.(sf);
+                  continue;
+                }
+                if (st.needsCache && !st.isCached) {
+                  seqFrameIdx = sf;
+                  break;
+                }
+              }
+              if (seqFrameIdx < 0) {
+                const cst = getState(curFrame);
+                if (!cst.isVoid && cst.needsCache && !cst.isCached) seqFrameIdx = curFrame;
+              }
+            }
+
+            if (seqFrameIdx >= 0) {
               if (!this._aeCachingPass) {
                 this._aeCachingPass = true;
-                this.stopWebAudioPlayback();
+                this._aeStepNextDuePerf = 0;
+                this._aeAudioAllowed = true;
+                this._aeAudioRate = 1;
+                this._aeAudioAnchorComp = seqFrameIdx / fps;
+                this._aeAudioAnchorPerf = performance.now();
                 for (const el of this.clipMediaEls.values()) {
                   try { if (!el.paused) el.pause(); } catch {}
                 }
               }
+              if (this.playhead !== seqFrameIdx / fps && !this._aeStepInFlight) {
+                this.playhead = clamp(seqFrameIdx / fps, lo, Math.max(lo, hi));
+              }
               if (!this._aeStepInFlight) {
                 const nowDue = performance.now();
                 if (this._aeStepNextDuePerf && nowDue < this._aeStepNextDuePerf) {
-                  // Lock caching playback strictly to realtime — never speed ahead beyond 1.0x!
                   this.rafId = requestAnimationFrame(tick);
                   return;
                 }
                 this._aeStepInFlight = true;
                 const myGen = this._aeStepGen || 0;
-                const stepFrameIdx = curFrame;
+                const stepFrameIdx = seqFrameIdx;
                 const stepTime = stepFrameIdx / fps;
-                const stepStartPerf = this._aeStepNextDuePerf || nowDue;
-                eng.seekAllVideosToTime(stepTime).then(async () => {
+                const stepWallStart = nowDue;
+                const stepDueBase = this._aeStepNextDuePerf || nowDue;
+
+                // Smoothly slow down Web Audio to match actual frame caching speed (clamped >= 0.25x, muted softly only below 0.25x)
+                const estStepMs = this._aeSmoothedStepMs || frameBudget;
+                const desiredRate = clamp(frameBudget / Math.max(frameBudget, estStepMs), 0.25, 1.0);
+                const tooSlowForAudio = estStepMs > frameBudget * 4.2;
+                this._aeAudioRate = desiredRate;
+                this._aeAudioGainTarget = tooSlowForAudio ? 0.0 : 1.0;
+                this._aeAudioAllowed = true;
+                if (this._audioCtx && !this._webAudioStalledFallback) {
+                  const estAudioPos = (this._aeAudioAnchorComp ?? stepTime) + Math.max(0, (nowDue - (this._aeAudioAnchorPerf ?? nowDue)) / 1000) * (this._aeLastAudioRate || 1);
+                  const drift = Math.abs(estAudioPos - stepTime);
+                  const hasSrcs = Array.isArray(this._webAudioSources) && this._webAudioSources.length > 0;
+                  if (!tooSlowForAudio && (!hasSrcs || drift > 0.28)) {
+                    this._aeAudioAnchorComp = stepTime;
+                    this._aeAudioAnchorPerf = nowDue;
+                    this._aeLastAudioRate = desiredRate;
+                    this.startWebAudioPlayback(stepTime, desiredRate);
+                  } else if (hasSrcs) {
+                    const tNow = this._audioCtx.currentTime;
+                    this._aeLastAudioRate = desiredRate;
+                    if (this._audioMasterGain) {
+                      try { this._audioMasterGain.gain.setTargetAtTime(this._aeAudioGainTarget, tNow, 0.04); } catch {}
+                    }
+                    for (let ai = 0; ai < this._webAudioSources.length; ai++) {
+                      const entry = this._webAudioSources[ai];
+                      try {
+                        entry.src.playbackRate.setTargetAtTime(clamp((entry.baseRate || 1) * desiredRate, 0.1, 8.0), tNow, 0.06);
+                      } catch {}
+                    }
+                    this.updateWebAudioLiveGains(stepTime);
+                  }
+                }
+
+                eng.seekAllVideosToTime(stepTime, 1000).then(async () => {
                   if (!this.isPlaying || myGen !== (this._aeStepGen || 0)) {
                     this._aeStepInFlight = false;
                     return;
                   }
-                  const ms = eng.renderAndCacheFrameSync(stepTime, stepFrameIdx);
+                  if (typeof eng.renderAndCacheFrameSyncAsync === 'function') {
+                    await eng.renderAndCacheFrameSyncAsync(stepTime, stepFrameIdx);
+                  } else {
+                    eng.renderAndCacheFrameSync(stepTime, stepFrameIdx);
+                  }
                   if (typeof eng.waitForPutSlot === 'function') await eng.waitForPutSlot(6);
                   if (!this.isPlaying || myGen !== (this._aeStepGen || 0)) {
                     this._aeStepInFlight = false;
                     return;
                   }
+                  const donePerf = performance.now();
+                  const wallStepMs = Math.max(1, donePerf - stepWallStart);
+                  this._aeSmoothedStepMs = this._aeSmoothedStepMs
+                    ? (this._aeSmoothedStepMs * 0.72 + wallStepMs * 0.28)
+                    : wallStepMs;
                   this._lastRenderedPlayFrame = stepFrameIdx;
                   this.updatePlayheadVisuals();
                   let nextT = (stepFrameIdx + 1) / fps;
-                  if (nextT >= hi - 0.0005) nextT = lo;
-                  this.playhead = clamp(nextT, lo, Math.max(lo, hi));
-                  const donePerf = performance.now();
-                  this.lastTickTs = donePerf;
-                  // Pace strictly >= frameBudget per frame so fast caching NEVER looks sped up!
-                  this._aeStepNextDuePerf = Math.max(donePerf, stepStartPerf + frameBudget);
-                  // Stay in contiguous caching pass until we reach an already-cached green frame or effects turn fast!
-                  if (ms < frameBudget * 0.45 && !eng.isDefinitelyHeavyAt?.(this.playhead)) {
-                    this._aeCachingPass = false;
-                    this._aeStepNextDuePerf = 0;
-                    this.startWebAudioPlayback(this.playhead, this.shuttleSpeed);
-                    this.syncMediaElementsForTime(this.playhead, true, true);
+                  if (nextT >= hi - 0.0005) {
+                    nextT = lo;
+                    this._lastRenderedPlayFrame = -1;
+                    this._aeAudioAnchorComp = lo;
+                    this._aeAudioAnchorPerf = donePerf;
+                    this.stopWebAudioPlayback();
                   }
+                  this.playhead = clamp(nextT, lo, Math.max(lo, hi));
+                  this.lastTickTs = donePerf;
+                  // Lock pacing strictly >= frameBudget per frame so caching NEVER plays sped up beyond 1.0x!
+                  this._aeStepNextDuePerf = Math.max(donePerf, stepDueBase + frameBudget);
                   this._aeStepInFlight = false;
                 }).catch(() => {
                   this._aeStepInFlight = false;
@@ -9100,13 +9228,18 @@
               return;
             }
 
-            // Returning from AE Sequential Caching Pass into cached (green) real-time playback: re-sync Web Audio cleanly!
+            // Returning from AE Sequential Caching Pass into cached (green) real-time playback: re-sync Web Audio cleanly at 1.0x!
             let resumedFromCachePass = false;
             if (this._aeCachingPass) {
               this._aeCachingPass = false;
+              this._aeAudioAllowed = false;
+              this._aeAudioGainTarget = 1.0;
+              this._aeAudioRate = 1.0;
               this._aeStepNextDuePerf = 0;
               resumedFromCachePass = true;
+              this.anchorPlayClock(this.playhead);
               this.startWebAudioPlayback(this.playhead, this.shuttleSpeed);
+              if (this.drawRuler) this.drawRuler();
             }
 
             // Sample-accurate monotonic Master Clock (AudioContext hardware clock -> performance.now fallback)
@@ -9115,48 +9248,7 @@
             if (this.shuttleSpeed > 0 && !resumedFromCachePass) {
               next = Math.max(this.playhead, next);
             }
-
-            // AE ADAPTIVE CACHE PACING: When playing 1x over uncached effected frames, NEVER outrun the cache
-            // or skip frames! If the GPU/NVENC cache writer is momentarily busy (e.g. Full 4K 3840x2160),
-            // hold cleanly for 1 tick and step strictly frame-by-frame so 100% of frames cache into a solid green bar.
-            // The instant playback hits cached (green) frames, pacing releases to locked 1.0x real-time!
-            const wantNextF = Math.floor(next * fps + 1e-4);
-            let wantCached = !eng || !this.chiGraphics?.cacheEnabled || eng.isFrameCached(wantNextF);
-            let firstUncachedF = wantCached ? -1 : wantNextF;
-            if (eng && this.chiGraphics?.cacheEnabled && this._lastRenderedPlayFrame >= 0 && wantNextF > this._lastRenderedPlayFrame + 1 && (wantNextF - this._lastRenderedPlayFrame) <= 4) {
-              for (let sf = this._lastRenderedPlayFrame + 1; sf < wantNextF; sf++) {
-                if (!eng.isFrameCached(sf)) {
-                  firstUncachedF = sf;
-                  wantCached = false;
-                  break;
-                }
-              }
-            }
-            const evalCheckT = firstUncachedF >= 0 ? (firstUncachedF / fps) : next;
-            const hasFxHere = Boolean(eng && eng.hasAnyEffectOrCompositeAt(evalCheckT));
-            if (Math.abs(this.shuttleSpeed - 1) < 0.001 && !wantCached && hasFxHere && this.chiGraphics?.cacheEnabled) {
-              if (eng.isCachePressured && eng.isCachePressured()) {
-                // Hold playhead briefly so NVENC/Rust queue drains without dropping a single frame!
-                this._cachePaceScale = eng.getCacheTargetRate ? eng.getCacheTargetRate() : 0.75;
-                this.anchorPlayClock(this.playhead);
-                this.rafId = requestAnimationFrame(tick);
-                return;
-              }
-              if (this._lastRenderedPlayFrame >= 0 && firstUncachedF >= 0 && wantNextF > firstUncachedF) {
-                next = firstUncachedF / fps;
-                this._cachePaceScale = eng.getCacheTargetRate ? eng.getCacheTargetRate() : 0.85;
-                this.anchorPlayClock(next);
-              } else if (this._lastRenderedPlayFrame >= 0 && wantNextF > this._lastRenderedPlayFrame + 1) {
-                // Step strictly frame-by-frame (never skip an uncached frame during Pass 1 caching!)
-                next = (this._lastRenderedPlayFrame + 1) / fps;
-                this._cachePaceScale = eng.getCacheTargetRate ? eng.getCacheTargetRate() : 0.85;
-                this.anchorPlayClock(next);
-              } else {
-                this._cachePaceScale = eng.getCacheTargetRate ? eng.getCacheTargetRate() : 1.0;
-              }
-            } else {
-              this._cachePaceScale = 1.0;
-            }
+            this._cachePaceScale = 1.0;
             let wrapped = false;
             if (next >= hi) {
               next = lo;
@@ -10523,6 +10615,12 @@
             `<button type="button" class="tl-tbtn ${trk.solo ? 'solo-on' : ''}" data-tact="solo" data-tid="${trk.id}" title="Solo Layer"><i class="ph ph-headphones"></i></button>`,
             `<button type="button" class="tl-tbtn ${trk.locked ? 'on' : ''}" data-tact="lock" data-tid="${trk.id}" title="Lock Layer"><i class="ph ${trk.locked ? 'ph-lock-simple' : 'ph-lock-simple-open'}"></i></button>`
           );
+        } else {
+          // Minimal default: show only active switch indicators so rows stay uncluttered while preserving state visibility
+          if (primaryClip?.motionBlur) parts.push(`<button type="button" class="tl-tbtn on" data-tact="mblur" data-tid="${trk.id}" title="Motion Blur (On)"><i class="ph ph-aperture"></i></button>`);
+          if (trk.muted) parts.push(`<button type="button" class="tl-tbtn mute-on" data-tact="mute" data-tid="${trk.id}" title="Muted"><i class="ph ph-speaker-slash"></i></button>`);
+          if (trk.solo) parts.push(`<button type="button" class="tl-tbtn solo-on" data-tact="solo" data-tid="${trk.id}" title="Solo"><i class="ph ph-headphones"></i></button>`);
+          if (trk.locked) parts.push(`<button type="button" class="tl-tbtn on" data-tact="lock" data-tid="${trk.id}" title="Locked"><i class="ph ph-lock-simple"></i></button>`);
         }
         if (showModes) {
           if (supportsVisualMode) {
@@ -13870,7 +13968,7 @@
     async seekExportMediaAt(timeSec) {
       const activeEls = new Set();
       const tasks = [];
-      const visit = (clipsArr, tracksArr, tSec, depth = 0) => {
+      const visit = (clipsArr, tracksArr, tSec, depth = 0, parentRev = false) => {
         if (!Array.isArray(clipsArr) || depth > 6) return;
         const fldVis = new Map();
         const hasSolo = Array.isArray(tracksArr) && tracksArr.some((tr) => tr.kind !== 'audio' && tr.kind !== 'folder' && tr.solo);
@@ -13900,17 +13998,30 @@
               if (pc.comp?.preserveFpsWhenNested && pc.comp?.fps > 0) {
                 nt = Math.floor(nt * pc.comp.fps + 1e-4) / pc.comp.fps;
               }
-              visit(pc.clips, pc.tracks, nt, depth + 1);
+              visit(pc.clips, pc.tracks, nt, depth + 1, Boolean(parentRev) !== Boolean(clip.reversed));
             }
             continue;
           }
           if (clip.kind !== 'video') continue;
+          const effRev = Boolean(parentRev) !== Boolean(clip.reversed);
+          const speed = clamp(clip.speed || 1, 0.1, 8.0);
+          const localT = clamp(tSec - clip.start, 0, clip.duration);
+          const maxSrcPre = Math.max(0.05, clip.sourceDuration || 3600);
+          const rawSrcPre = clip.freezeFrame
+            ? (clip.freezeTime ?? clip.trimIn ?? 0)
+            : (clip.reversed
+              ? ((clip.trimIn || 0) + Math.max(0, clip.duration - localT) * speed)
+              : ((clip.trimIn || 0) + localT * speed));
+          const srcPre = clamp(rawSrcPre, 0, Math.max(0, maxSrcPre - 0.02));
+          if (effRev && this.chiEngine?.canServeRustReverse?.(clip)) {
+            const dims = this.getRenderDims(true);
+            tasks.push(this.chiEngine.fetchRustVideoFrame(clip, srcPre, dims.w, dims.h, -1));
+            continue;
+          }
           const v = this.ensureClipMediaElement(clip, false);
           if (!v) continue;
           activeEls.add(v);
           if (!v.paused) try { v.pause(); } catch {}
-          const speed = clamp(clip.speed || 1, 0.1, 8.0);
-          const localT = clamp(tSec - clip.start, 0, clip.duration);
           const maxSrc = Math.max(0.05, clip.sourceDuration || (v.duration > 0 && Number.isFinite(v.duration) ? v.duration : 3600));
           const rawSrcT = clip.freezeFrame
             ? (clip.freezeTime ?? clip.trimIn ?? 0)
@@ -14183,16 +14294,27 @@
           exportCtx.clearRect(0, 0, ew, eh);
           exportCtx.drawImage(this.compCanvas, 0, 0, ew, eh);
           const rgba = exportCtx.getImageData(0, 0, ew, eh).data;
-
-          const fr = await fetch(`/api/export/frame?id=${encodeURIComponent(sid)}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/octet-stream' },
-            body: rgba,
-          });
-          if (!fr.ok) {
-            const err = await fr.json().catch(() => ({}));
-            throw new Error(err.error || `Frame ${f} upload failed`);
+          // CRITICAL (Electron 33 / Chromium 130): Use XMLHttpRequest + reused Uint8Array to avoid
+          // fetch() binary POST leak (~16.4 MB per 1080p frame / ~66 MB per 4K frame -> OOM on long exports!).
+          if (!this._exportUploadBuf || this._exportUploadBuf.byteLength !== rgba.byteLength) {
+            this._exportUploadBuf = new Uint8Array(rgba.byteLength);
           }
+          this._exportUploadBuf.set(rgba);
+          await new Promise((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', `/api/export/frame?id=${encodeURIComponent(sid)}`);
+            xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+            xhr.onload = () => {
+              if (xhr.status >= 200 && xhr.status < 300) resolve();
+              else {
+                let msg = `Frame ${f} upload failed (${xhr.status})`;
+                try { const j = JSON.parse(xhr.responseText); if (j?.error) msg = j.error; } catch {}
+                reject(new Error(msg));
+              }
+            };
+            xhr.onerror = () => reject(new Error(`Frame ${f} network error`));
+            xhr.send(this._exportUploadBuf);
+          });
 
           const pct = ((f + 1) / totalFrames) * 95;
           const elapsed = (performance.now() - t0) / 1000;
@@ -14207,6 +14329,7 @@
         if (fin && fin.ok) {
           const mb = (fin.fileSize / (1024 * 1024)).toFixed(2);
           onProgress?.(100, `Done: ${fin.outputPath} (${mb} MB, ${fin.framesWritten} frames)`);
+          try { const s = new Audio('/api/chi/export-done-sound'); s.volume = 0.45; s.play().catch(() => {}); } catch {}
         } else {
           onProgress?.(0, `FFmpeg Error: ${fin?.error || 'Unknown failure'}`);
         }
@@ -14218,6 +14341,7 @@
         return { ok: false, error: err.message };
       } finally {
         this._isExporting = false;
+        this._exportUploadBuf = null;
         exportCanvas.width = 1;
         exportCanvas.height = 1;
         this.resizeCompCanvas(false);

@@ -94,16 +94,36 @@
       return b;
     };
 
-    // Per-Precomp LRU Frame Cache: prevents double-rendering & re-rendering unchanged precomp frames!
+    // Per-Precomp LRU Frame Cache + Recycled Canvas Pool: prevents double-rendering & Skia surface churn!
     const precompFrameCache = new Map(); // cacheKey -> { cv, compId, w, h }
+    const precompCanvasPool = []; // recycled offscreen canvases (max 16)
     const precompCacheStats = { hits: 0, misses: 0 };
     tl._precompFrameCache = precompFrameCache;
     tl._precompCacheStats = precompCacheStats;
 
+    function recyclePrecompCanvas(cv) {
+      if (!cv) return;
+      if (precompCanvasPool.length < 16) {
+        precompCanvasPool.push(cv);
+      } else {
+        cv.width = 1;
+        cv.height = 1;
+      }
+    }
+    function acquirePrecompCanvas(w, h) {
+      const idx = precompCanvasPool.findIndex((c) => c.width === w && c.height === h);
+      const cv = idx !== -1 ? precompCanvasPool.splice(idx, 1)[0] : (precompCanvasPool.pop() || document.createElement('canvas'));
+      if (cv.width !== w) cv.width = w;
+      if (cv.height !== h) cv.height = h;
+      const ctx = cv.getContext('2d', { alpha: true });
+      ctx.clearRect(0, 0, w, h);
+      return { cv, ctx };
+    }
+
     tl.invalidatePrecompCache = function (compId = null) {
       if (!compId) {
         for (const entry of precompFrameCache.values()) {
-          if (entry?.cv) { entry.cv.width = 1; entry.cv.height = 1; }
+          if (entry?.cv) recyclePrecompCanvas(entry.cv);
         }
         precompFrameCache.clear();
         precompCacheBytes = 0;
@@ -112,7 +132,7 @@
       for (const [key, entry] of precompFrameCache.entries()) {
         if (entry?.compId === compId) {
           precompCacheBytes = Math.max(0, precompCacheBytes - (entry.bytes || 0));
-          if (entry.cv) { entry.cv.width = 1; entry.cv.height = 1; }
+          if (entry.cv) recyclePrecompCanvas(entry.cv);
           precompFrameCache.delete(key);
         }
       }
@@ -1091,6 +1111,9 @@
         }
       };
 
+      const prevCollapsedRev = Boolean(this._renderEffectiveReversed);
+      this._renderEffectiveReversed = prevCollapsedRev !== Boolean(clip.reversed);
+      try {
       for (let ti = pcTracks.length - 1; ti >= 0; ti--) {
         const t = pcTracks[ti];
         if (!t.visible || t.kind === 'audio' || t.kind === 'folder') continue;
@@ -1183,6 +1206,9 @@
           });
         }
       }
+      } finally {
+        this._renderEffectiveReversed = prevCollapsedRev;
+      }
       return true;
     };
 
@@ -1268,7 +1294,11 @@
           if (t.kind === 'folder') fldVis.set(t.id, Boolean(t.visible));
         }
 
-        for (let ti = pcTracks.length - 1; ti >= 0; ti--) {
+      const prevEffRev = Boolean(this._renderEffectiveReversed);
+      const nextEffRev = prevEffRev !== Boolean(clip.reversed);
+      this._renderEffectiveReversed = nextEffRev;
+      try {
+      for (let ti = pcTracks.length - 1; ti >= 0; ti--) {
           const t = pcTracks[ti];
           if (!t.visible || t.kind === 'audio' || t.kind === 'folder') continue;
           if (t.folderId && fldVis.get(t.folderId) === false) continue;
@@ -1332,9 +1362,12 @@
             });
           }
         }
+      } finally {
+        this._renderEffectiveReversed = prevEffRev;
+      }
 
         // Snapshot freshly rendered precomp frame into strict byte-budgeted LRU cache!
-        if (cacheKey && fpInfo && fpInfo.canCache && !this._isExporting && !this._isAdjustingFx && !this._drawingShape) {
+        if (cacheKey && fpInfo && fpInfo.canCache && !this._isExporting && !this._isAdjustingFx && !this._drawingShape && !this._rustRevFrameMiss) {
           const entryBytes = Math.max(1, pw * ph * 4);
           const budgetBytes = getPrecompBudgetBytes();
           const maxEntries = getPrecompMaxCacheEntries(pw, ph);
@@ -1342,13 +1375,10 @@
             const oldestKey = precompFrameCache.keys().next().value;
             const oldest = precompFrameCache.get(oldestKey);
             precompCacheBytes = Math.max(0, precompCacheBytes - (oldest?.bytes || 0));
-            if (oldest?.cv) { oldest.cv.width = 1; oldest.cv.height = 1; }
+            if (oldest?.cv) recyclePrecompCanvas(oldest.cv);
             precompFrameCache.delete(oldestKey);
           }
-          const snapCv = document.createElement('canvas');
-          snapCv.width = pw;
-          snapCv.height = ph;
-          const snapCtx = snapCv.getContext('2d', { alpha: true });
+          const { cv: snapCv, ctx: snapCtx } = acquirePrecompCanvas(pw, ph);
           snapCtx.drawImage(buf.cv, 0, 0, pw, ph);
           precompFrameCache.set(cacheKey, { cv: snapCv, compId: clip.preCompId, w: pw, h: ph, bytes: entryBytes });
           precompCacheBytes += entryBytes;
@@ -1384,7 +1414,7 @@
         if (clip.freezeFrame) {
           targetSrcT = clamp(clip.freezeTime ?? clip.trimIn, 0, Math.max(0, (el.duration || 10) - 0.02));
           if (!el.paused) el.pause();
-        } else if (clip.reversed) {
+        } else if (clip.reversed && !this.chiEngine?.canServeRustReverse?.(clip)) {
           const endT = Math.min(el.duration || clip.sourceDuration || 5, clip.trimIn + clip.duration * (clip.speed || 1));
           targetSrcT = clamp(endT - localT * (clip.speed || 1), 0, Math.max(0, (el.duration || 10) - 0.02));
           if (!el.paused) el.pause();
@@ -1496,7 +1526,7 @@
         gBtn.type = 'button';
         gBtn.id = 'chi-guides-btn';
         gBtn.className = 'tl-btn icon';
-        gBtn.style.cssText = 'width:24px; height:24px; padding:0;';
+        gBtn.style.cssText = 'width:22px; height:22px; padding:0;';
         gBtn.title = "Viewport Guides: Off (')";
         gBtn.innerHTML = '<i class="ph ph-grid-four"></i>';
         gBtn.onclick = (e) => {
@@ -1519,7 +1549,7 @@
           tgBtn.type = 'button';
           tgBtn.id = 'chi-trans-grid-btn';
           tgBtn.className = 'tl-btn icon';
-          tgBtn.style.cssText = 'width:24px; height:24px; padding:0;';
+          tgBtn.style.cssText = 'width:22px; height:22px; padding:0;';
           tgBtn.title = 'Toggle Transparency Grid';
           tgBtn.innerHTML = '<i class="ph ph-checkerboard"></i>';
           tgBtn.onclick = (e) => {
@@ -1570,18 +1600,19 @@
         (clip.mediaId && this.mediaBin.find((m) => m.id === clip.mediaId)?.isSolid)
       );
 
-      // A) Masks Section (Cleanly Separated! Hidden on Solid Matte / Null / Camera / Light)
+      // A) Masks Section — ONLY show in Props when the layer actually has mask(s) added!
       if (clip.kind !== 'null' && clip.kind !== 'camera' && clip.kind !== 'light' && !isSolidClip) {
         const masks = clip.masks || [];
+        if (masks.length > 0) {
         const mSec = document.createElement('div');
         mSec.className = 'tl-fx-section';
         mSec.innerHTML = `
-          <div class="tl-fx-sec-hdr"><span>Masks${masks.length ? ` (${masks.length})` : ''}</span><span>−</span></div>
+          <div class="tl-fx-sec-hdr"><span>Masks (${masks.length})</span><span>−</span></div>
           <div class="tl-fx-sec-body">
             <div style="display:flex; gap:4px;">
-              <button type="button" id="chi-draw-msk-rect" class="tl-btn" style="flex:1; height:24px; font-size:10px;"><i class="ph ph-rectangle"></i><span>Rect</span></button>
-              <button type="button" id="chi-draw-msk-ell" class="tl-btn" style="flex:1; height:24px; font-size:10px;"><i class="ph ph-circle"></i><span>Ellipse</span></button>
-              <button type="button" id="chi-draw-msk-pen" class="tl-btn" style="flex:1; height:24px; font-size:10px;"><i class="ph ph-pen-nib"></i><span>Pen</span></button>
+              <button type="button" id="chi-draw-msk-rect" class="tl-btn" style="flex:1; height:21px; font-size:10px;"><i class="ph ph-rectangle"></i><span>Rect</span></button>
+              <button type="button" id="chi-draw-msk-ell" class="tl-btn" style="flex:1; height:21px; font-size:10px;"><i class="ph ph-circle"></i><span>Ellipse</span></button>
+              <button type="button" id="chi-draw-msk-pen" class="tl-btn" style="flex:1; height:21px; font-size:10px;"><i class="ph ph-pen-nib"></i><span>Pen</span></button>
             </div>
             ${masks.map((m, idx) => `
               <div class="chi-mask-card" data-msk-idx="${idx}">
@@ -1667,10 +1698,12 @@
           };
           this.bindScrubbyNumber(inp);
         });
+        }
 
-        // A2) Track Matte Section (Cleanly Separated!)
+        // A2) Track Matte Section — ONLY show in Props when a Track Matte is actually active!
         const tm = clip.trackMatte || { mode: 'none', sourceClipId: '' };
         const matteCandidates = this.clips.filter((c) => c.id !== clip.id && c.kind !== 'audio' && c.kind !== 'null' && c.kind !== 'camera' && c.kind !== 'light');
+        if (tm.mode !== 'none') {
         const tmSec = document.createElement('div');
         tmSec.className = 'tl-fx-section';
         tmSec.innerHTML = `
@@ -1708,6 +1741,7 @@
         };
         const tmSrc = tmSec.querySelector('#chi-tm-src');
         if (tmSrc) tmSrc.onchange = () => { this.pushUndo(); clip.trackMatte.sourceClipId = tmSrc.value; this.requestCompRender(); };
+        }
       }
 
       // B) Cleanly Separated: Motion Blur & Time and Transitions (Color Grade removed from Props for clean minimalism!)
@@ -1715,8 +1749,8 @@
         const trIn = clip.transitionIn = { type: 'none', duration: 0.6, ...(clip.transitionIn || {}) };
         const trOut = clip.transitionOut = { type: 'none', duration: 0.6, ...(clip.transitionOut || {}) };
 
-        // B1) Motion Blur & Time (Hidden on Solid Matte for minimal Props)
-        if (!isSolidClip) {
+        // B1) Motion Blur & Time — ONLY show when Motion Blur, Reverse, or Freeze is actually active!
+        if (!isSolidClip && (clip.motionBlur || clip.reversed || clip.freezeFrame)) {
           const mbSec = document.createElement('div');
           mbSec.className = 'tl-fx-section';
           mbSec.innerHTML = `
@@ -1726,12 +1760,12 @@
                 <span class="tl-prop-lbl">Motion Blur</span>
                 <input id="chi-clip-mb" type="checkbox" ${clip.motionBlur ? 'checked' : ''} title="Motion Blur">
               </div>
-              ${clip.kind === 'video' ? `
+              ${(clip.kind === 'video' || clip.kind === 'audio' || clip.kind === 'precomp') ? `
                 <div class="tl-prop-row">
                   <span class="tl-prop-lbl">Time</span>
                   <div style="display:flex; gap:6px;">
-                    <button type="button" id="chi-time-rev" class="tl-btn ${clip.reversed ? 'active' : ''}" style="height:22px; font-size:10px;">Reverse</button>
-                    <button type="button" id="chi-time-frz" class="tl-btn ${clip.freezeFrame ? 'active' : ''}" style="height:22px; font-size:10px;">Freeze</button>
+                    <button type="button" id="chi-time-rev" class="tl-btn ${clip.reversed ? 'active' : ''}" style="height:22px; font-size:10px;" title="Time-Reverse Layer (Ctrl+Alt+R)">Reverse</button>
+                    ${clip.kind !== 'audio' ? `<button type="button" id="chi-time-frz" class="tl-btn ${clip.freezeFrame ? 'active' : ''}" style="height:22px; font-size:10px;">Freeze</button>` : ''}
                   </div>
                 </div>` : ''}
             </div>
@@ -1750,7 +1784,11 @@
             this.requestCompRender();
           };
           const revBtn = mbSec.querySelector('#chi-time-rev');
-          if (revBtn) revBtn.onclick = () => { this.pushUndo(); clip.reversed = !clip.reversed; this.renderFxDrawer(); this.requestCompRender(); };
+          if (revBtn) revBtn.onclick = () => {
+            if (typeof this.toggleTimeReverseSelected === 'function') this.toggleTimeReverseSelected(clip);
+            else { this.pushUndo(); clip.reversed = !clip.reversed; this.invalidatePrecompCache?.(); this.syncMediaElementsForTime?.(this.playhead, this.isPlaying, true); this.requestCompRender(); }
+            this.renderFxDrawer();
+          };
           const frzBtn = mbSec.querySelector('#chi-time-frz');
           if (frzBtn) frzBtn.onclick = () => {
             this.pushUndo();
@@ -1761,7 +1799,8 @@
           };
         }
 
-        // B2) Transitions Section
+        // B2) Transitions Section — ONLY show when a Transition In/Out is actually added!
+        if (trIn.type !== 'none' || trOut.type !== 'none') {
         const trSec = document.createElement('div');
         trSec.className = 'tl-fx-section';
         trSec.innerHTML = `
@@ -1800,6 +1839,7 @@
         };
         bindN(trSec, '#chi-trin-dur', (v) => { trIn.duration = clamp(v, 0.05, 10); });
         bindN(trSec, '#chi-trout-dur', (v) => { trOut.duration = clamp(v, 0.05, 10); });
+        }
       }
     };
 

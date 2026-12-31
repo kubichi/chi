@@ -108,12 +108,12 @@
     else if (gpuTier === 'integrated' || totalRamGb <= 12) maxHotVideoDecoders = 6;
     else if (totalRamGb >= 32 && cpuCores >= 8) maxHotVideoDecoders = 12;
 
-    let hotRingMb = 160;
-    if (gpuTier === 'software' || totalRamGb <= 4) hotRingMb = 64;
-    else if (gpuTier === 'integrated' || totalRamGb <= 8) hotRingMb = 96;
-    else if (totalRamGb >= 32 && gpuTier === 'discrete') hotRingMb = 256;
-    else if (totalRamGb >= 16 && gpuTier === 'discrete') hotRingMb = 160;
-    if (freeRamGb > 0 && freeRamGb < 2.0) hotRingMb = Math.min(hotRingMb, 80);
+    let hotRingMb = 240;
+    if (gpuTier === 'software' || totalRamGb <= 4) hotRingMb = 80;
+    else if (gpuTier === 'integrated' || totalRamGb <= 8) hotRingMb = 128;
+    else if (totalRamGb >= 32 && gpuTier === 'discrete') hotRingMb = 384;
+    else if (totalRamGb >= 16 && gpuTier === 'discrete') hotRingMb = 240;
+    if (freeRamGb > 0 && freeRamGb < 2.0) hotRingMb = Math.min(hotRingMb, 96);
 
     const workerBudgetMb = totalRamGb <= 8 ? 48 : (totalRamGb >= 32 ? 160 : 96);
     const workerMaxCount = totalRamGb <= 8 ? 4 : (totalRamGb >= 32 ? 14 : 8);
@@ -745,15 +745,26 @@
     hashInt((tr.flipH ? 1 : 0) | (tr.flipV ? 2 : 0) | (c.separateScale ? 4 : 0));
   }
 
+    const _hashTrkMap = new Map();
+    const _hashTrkOrder = new Map();
+    const _hashFldVis = new Map();
+    const _hashClipById = new Map();
+
     function computeFrameHashInfo(tl, frameIdx, exactTimeSec = null) {
       const fps = Math.max(1, tl.comp.fps || 30);
+      const scaleKey = tl.previewScale || 0.5;
+      const engRef = tl.chiEngine;
+      if (engRef && exactTimeSec === null && !engRef.hashesDirty && engRef._metaCacheScale === scaleKey && engRef._metaCacheCompId === tl.activeCompId) {
+        const hit = engRef.frameMetaCache?.get(frameIdx);
+        if (hit) return hit;
+      }
       // Always quantize to exact frame boundary (frameIdx / fps) so renderFrameAt, renderAndCacheFrameSync,
       // rebuildFrameHashes, and isFrameCached produce 100% IDENTICAL hashes (zero unclosable cut/scrub gaps!).
       const timeSec = frameIdx / fps;
     hashReset();
     hashInt(tl.comp.width | 0);
     hashInt(tl.comp.height | 0);
-    hashNum(tl.previewScale || 0.5);
+    hashNum(scaleKey);
     hashStr(tl.showTransparencyGrid ? '__trans__' : (tl.comp.bgColor || '#000'));
     hashInt(tl.comp.motionBlur ? 1 : 0);
     hashInt((tl.comp.shutterAngle || 180) | 0);
@@ -761,9 +772,13 @@
     hashInt((tl.chiGraphics?.msaaSamples ?? 4) | 0);
     hashStr(tl.guideMode || 'off');
 
-    const trkMap = new Map();
-    const trkOrder = new Map();
-    const fldVis = new Map();
+    _hashTrkMap.clear();
+    _hashTrkOrder.clear();
+    _hashFldVis.clear();
+    _hashClipById.clear();
+    const trkMap = _hashTrkMap;
+    const trkOrder = _hashTrkOrder;
+    const fldVis = _hashFldVis;
     let hasSolo = false;
     for (let i = 0; i < tl.tracks.length; i++) {
       const t = tl.tracks[i];
@@ -773,10 +788,24 @@
       else if (t.kind !== 'audio' && t.solo) hasSolo = true;
     }
 
-    const clipById = new Map();
+    const clipById = _hashClipById;
     for (let i = 0; i < tl.clips.length; i++) clipById.set(tl.clips[i].id, tl.clips[i]);
 
     let activeVisualCount = 0;
+
+    // Detect active Posterize Time on adjustment layers or clips so duplicate held frames share 1 cache hash!
+    const getPosterizeFps = (fxList) => {
+      if (!Array.isArray(fxList)) return 0;
+      for (let fi = fxList.length - 1; fi >= 0; fi--) {
+        const ef = fxList[fi];
+        if (ef && ef.enabled && ef.effectId === 'ae_posterize_time') {
+          const fr = Number(ef.effectSettings?.ae?.ae_posterize_time?.frameRate ?? ef.params?.frameRate ?? 0);
+          if (fr >= 0.5 && fr < fps) return fr;
+        }
+      }
+      return 0;
+    };
+    const quantPosterize = (t, pf) => (pf >= 0.5 && pf < fps ? (Math.floor(Math.max(0, t) * pf + 1e-4) / pf) : t);
 
     for (let i = 0; i < tl.clips.length; i++) {
       const c = tl.clips[i];
@@ -789,11 +818,13 @@
 
       if (c.kind !== 'null' && c.kind !== 'camera' && c.kind !== 'light') activeVisualCount++;
 
-      const lt = timeSec - c.start;
+      const clipPF = getPosterizeFps(c.effects);
+      const lt = quantPosterize(timeSec - c.start, clipPF);
+      const qTimeSec = c.start + lt;
       hashStr(c.id);
       hashStr(c.kind);
       hashInt(trkOrder.get(c.trackId) || 0);
-      hashClipTransformAt(c, timeSec);
+      hashClipTransformAt(c, qTimeSec);
       hashInt((c.is3D ? 1 : 0) | (c.continuouslyRasterize === false ? 0 : 2) | (c.motionBlur ? 4 : 0) | (c.isAdjustmentLayer ? 8 : 0));
       hashNum(c.fadeIn || 0);
       hashNum(c.fadeOut || 0);
@@ -805,7 +836,7 @@
         const pc = clipById.get(pId);
         if (!pc) break;
         hashStr(pc.id);
-        hashClipTransformAt(pc, timeSec);
+        hashClipTransformAt(pc, qTimeSec);
         pId = pc.parentId;
         pDepth++;
       }
@@ -1029,6 +1060,15 @@
       // Active-window hardware video decoder overflow cache
       nvdecFrames: new Map(), // key -> ImageBitmap
       nvdecFetching: new Set(),
+      // Rust BurstPool Reverse + Persistent Forward Stream Video Client (zero HTML5 <video> seek stalls!)
+      revBitmaps: new Map(), // key -> ImageBitmap
+      revOrder: [],
+      revBytes: 0,
+      revFetching: new Map(), // key -> Promise<ImageBitmap|null>
+      revPrefetchedChunks: new Set(), // chunkKey
+      frameMetaCache: new Map(), // frameIdx -> { hashHex, activeVisualCount, needsCache }
+      _metaCacheScale: 0.5,
+      _metaCacheCompId: 'root',
       // Zero-flicker AE Idle Background RAM Pre-Cacher (dedicated offscreen video pool + canvas!)
       bgVideoEls: new Map(), // clipId -> { el, url }
       bgCompCanvas: null,
@@ -1150,6 +1190,197 @@
     }
     eng.ensureConnected = connectRustEngine;
 
+    // ------------------------------------------------------------------------
+    // A2) Rust BurstPool Reverse Video Frame Server Client
+    //     Replaces Chromium's stalling backward H.264 <video> seeks with
+    //     sequential LZ4-cached frames from chi-engine.exe + background prefetch!
+    // ------------------------------------------------------------------------
+    function clearRustRevCache() {
+      for (const bmp of eng.revBitmaps.values()) {
+        try { bmp.close(); } catch {}
+      }
+      eng.revBitmaps.clear();
+      eng.revOrder.length = 0;
+      eng.revBytes = 0;
+      eng.revFetching.clear();
+      eng.revPrefetchedChunks.clear();
+    }
+    eng.clearRustRevCache = clearRustRevCache;
+
+    function isAbsDiskPath(p) {
+      if (!p || typeof p !== 'string') return false;
+      return /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith('\\\\') || p.startsWith('/');
+    }
+    eng._rustFailedMediaPaths = new Set();
+
+    eng.canServeRustReverse = function (clip) {
+      if (!eng.connected || !eng.url || !eng.health?.mediaHw?.ffmpegOk || !clip || clip.kind !== 'video' || !clip.mediaId) return false;
+      const m = tl.mediaBin?.find((x) => x.id === clip.mediaId);
+      if (!m || !m.path || !isAbsDiskPath(m.path)) return false;
+      if (eng._rustFailedMediaPaths?.has(m.path)) return false;
+      return true;
+    };
+
+    eng.shouldUseRustVideo = function (clip, effRev = false) {
+      if (!eng.canServeRustReverse(clip)) return false;
+      if (effRev) return true;
+      // During AE sequential no-skip caching pass, stream forward clips through persistent Rust FFmpeg pipes
+      // so cold 4K/precomp cuts never wait 200-450ms on Chromium <video> seeks!
+      return Boolean(tl._aeCachingPass && tl.chiGraphics?.rustForwardDecode !== false);
+    };
+
+    eng.warmUpcomingCompVideos = function () {
+      if (!eng.connected || !eng.url || !eng.health?.mediaHw?.ffmpegOk) return;
+      const dims = tl.getRenderDims ? tl.getRenderDims(false) : { w: 960, h: 540 };
+      const items = [];
+      const seen = new Set();
+      const visit = (clipsArr, tMin, depth = 0) => {
+        if (!Array.isArray(clipsArr) || depth > 4 || items.length >= 6) return;
+        for (let i = 0; i < clipsArr.length && items.length < 6; i++) {
+          const c = clipsArr[i];
+          if (c.kind === 'precomp' && c.preCompId) {
+            const pc = c.preCompId === 'root' ? tl._rootCompStash : (tl.preComps || []).find((x) => x.id === c.preCompId);
+            if (pc?.clips) visit(pc.clips, Math.max(0, tMin - c.start), depth + 1);
+          } else if (c.kind === 'video' && c.mediaId && c.reversed) {
+            const m = tl.mediaBin?.find((x) => x.id === c.mediaId);
+            if (!m?.path || seen.has(m.path)) continue;
+            seen.add(m.path);
+            const sp = resolveRustRevSpec(c, Math.max(0, c.trimIn || 0), dims.w, dims.h);
+            if (sp) items.push({ path: sp.path, t: sp.srcT, fps: sp.fps, w: sp.tw, h: sp.th });
+          }
+        }
+      };
+      try {
+        visit(tl.clips, tl.playhead || 0, 0);
+        if (items.length > 0) {
+          fetch(`${eng.url}/engine/video/warm`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ items }),
+          }).catch(() => {});
+        }
+      } catch {}
+    };
+
+    function resolveRustRevSpec(clip, srcT, w, h) {
+      const m = tl.mediaBin?.find((x) => x.id === clip?.mediaId);
+      if (!m || !m.path) return null;
+      const fps = Math.max(12, Math.min(60, Number(tl.comp?.fps || m.fps || 30)));
+      // CRITICAL: Always size & key from the ROOT composition render dims (not caller's precomp w/h!)
+      // so seekAllVideosToTime, checkVideosReady, and renderClipSourceToLayer produce 100% IDENTICAL keys
+      // for landscape clips inside square precomps (prevents key mismatch -> black cached frames!).
+      const rootDims = tl.getRenderDims ? tl.getRenderDims(false) : null;
+      const boxW = Math.max(32, Math.min(3840, Math.round(rootDims?.w || w || 960)));
+      const boxH = Math.max(32, Math.min(2160, Math.round(rootDims?.h || h || 540)));
+      // Preserve native source aspect ratio so portrait (2160x3840) / landscape (1920x1080) inside square comps NEVER stretch!
+      const mw = Number(m.width || 0);
+      const mh = Number(m.height || 0);
+      let tw = boxW;
+      let th = boxH;
+      if (mw > 0 && mh > 0) {
+        const s = Math.min(boxW / mw, boxH / mh);
+        tw = Math.max(32, Math.round(mw * s));
+        th = Math.max(32, Math.round(mh * s));
+      }
+      tw = Math.min(3840, tw) & ~1;
+      th = Math.min(2160, th) & ~1;
+      const clampedT = Math.max(0, srcT);
+      const frameIdx = Math.floor(clampedT * fps);
+      const burstFrames = Math.max(12, Math.min(32, Math.round(fps)));
+      const chunkStart = Math.floor(frameIdx / burstFrames) * burstFrames;
+      const key = `${m.path}|${frameIdx}|${tw}x${th}|${fps.toFixed(1)}`;
+      const chunkKey = `${m.path}|${chunkStart}|${tw}x${th}|${fps.toFixed(1)}`;
+      return { path: m.path, srcT: clampedT, fps, tw, th, frameIdx, chunkStart, key, chunkKey };
+    }
+
+    function storeRevBitmap(key, bmp) {
+      if (!bmp) return;
+      const prevIdx = eng.revOrder.indexOf(key);
+      if (prevIdx !== -1) eng.revOrder.splice(prevIdx, 1);
+      if (eng.revBitmaps.has(key)) {
+        const old = eng.revBitmaps.get(key);
+        eng.revBytes = Math.max(0, eng.revBytes - ((old?.width || 0) * (old?.height || 0) * 4));
+        try { old.close(); } catch {}
+      }
+      eng.revBitmaps.set(key, bmp);
+      eng.revOrder.push(key);
+      eng.revBytes += (bmp.width || 0) * (bmp.height || 0) * 4;
+      const maxRevBytes = 128 * 1024 * 1024;
+      while (eng.revOrder.length > 0 && (eng.revOrder.length > 16 || eng.revBytes > maxRevBytes)) {
+        const vic = eng.revOrder.shift();
+        const vb = eng.revBitmaps.get(vic);
+        if (vb) {
+          eng.revBytes = Math.max(0, eng.revBytes - ((vb.width || 0) * (vb.height || 0) * 4));
+          try { vb.close(); } catch {}
+          eng.revBitmaps.delete(vic);
+        }
+      }
+    }
+
+    eng.hasRustVideoFrame = function (clip, srcT, w, h) {
+      const sp = resolveRustRevSpec(clip, srcT, w, h);
+      return Boolean(sp && eng.revBitmaps.has(sp.key));
+    };
+
+    eng.prefetchRustVideo = function (clip, srcT, w, h, dir = -1) {
+      if (!eng.canServeRustReverse(clip)) return;
+      const sp = resolveRustRevSpec(clip, srcT, w, h);
+      if (!sp || eng.revPrefetchedChunks.has(sp.chunkKey)) return;
+      eng.revPrefetchedChunks.add(sp.chunkKey);
+      if (eng.revPrefetchedChunks.size > 128) eng.revPrefetchedChunks.clear();
+      fetch(`${eng.url}/engine/video/prefetch?path=${encodeURIComponent(sp.path)}&t=${sp.srcT.toFixed(4)}&fps=${sp.fps.toFixed(2)}&w=${sp.tw}&h=${sp.th}&dir=${dir}`).catch(() => {});
+    };
+
+    eng.fetchRustVideoFrame = function (clip, srcT, w, h, dir = -1) {
+      if (!eng.canServeRustReverse(clip)) return Promise.resolve(null);
+      const sp = resolveRustRevSpec(clip, srcT, w, h);
+      if (!sp) return Promise.resolve(null);
+      const cached = eng.revBitmaps.get(sp.key);
+      if (cached) {
+        // Refresh LRU recency & trigger background prefetch
+        const idx = eng.revOrder.indexOf(sp.key);
+        if (idx !== -1) { eng.revOrder.splice(idx, 1); eng.revOrder.push(sp.key); }
+        eng.prefetchRustVideo(clip, srcT, w, h, dir);
+        return Promise.resolve(cached);
+      }
+      if (eng.revFetching.has(sp.key)) return eng.revFetching.get(sp.key);
+      const p = fetch(`${eng.url}/engine/video/frame?path=${encodeURIComponent(sp.path)}&t=${sp.srcT.toFixed(4)}&fps=${sp.fps.toFixed(2)}&w=${sp.tw}&h=${sp.th}&dir=${dir}`)
+        .then(async (res) => {
+          if (res.status !== 200) {
+            if (eng._rustFailedMediaPaths) eng._rustFailedMediaPaths.add(sp.path);
+            return null;
+          }
+          const rw = parseInt(res.headers.get('X-Chi-W') || '0', 10);
+          const rh = parseInt(res.headers.get('X-Chi-H') || '0', 10);
+          const ab = await res.arrayBuffer();
+          if (rw <= 0 || rh <= 0 || ab.byteLength !== rw * rh * 4) return null;
+          const imgData = new ImageData(new Uint8ClampedArray(ab), rw, rh);
+          const bmp = await createImageBitmap(imgData);
+          storeRevBitmap(sp.key, bmp);
+          if (!tl.isPlaying && !tl._isExporting && !tl._isBgCachingRender) tl.requestCompRender();
+          return bmp;
+        })
+        .catch(() => null)
+        .finally(() => eng.revFetching.delete(sp.key));
+      eng.revFetching.set(sp.key, p);
+      return p;
+    };
+
+    eng.tryGetRustVideoFrame = function (clip, srcT, w, h, dir = -1) {
+      if (!eng.canServeRustReverse(clip)) return null;
+      const sp = resolveRustRevSpec(clip, srcT, w, h);
+      if (!sp) return null;
+      const cached = eng.revBitmaps.get(sp.key);
+      if (cached) {
+        const idx = eng.revOrder.indexOf(sp.key);
+        if (idx !== -1) { eng.revOrder.splice(idx, 1); eng.revOrder.push(sp.key); }
+        eng.prefetchRustVideo(clip, srcT, w, h, dir);
+        return cached;
+      }
+      eng.fetchRustVideoFrame(clip, srcT, w, h, dir);
+      return null;
+    };
+
     async function syncEngineConfig() {
       const cfg = tl.chiGraphics;
       // Apply 3D renderer MSAA / pixel ratio live if 3D engine exists
@@ -1203,6 +1434,7 @@
       eng.hotBytes = 0;
       eng.uploadedHashes.clear();
       eng.renderedVoidHashes.clear();
+      clearRustRevCache();
       eng.pendingUploadHashes.clear();
       eng.putQueue.length = 0;
       eng.workerPutPending = 0;
@@ -1242,28 +1474,80 @@
         let offCv = null, offCtx = null;
         let putQ = [], inFlightPut = 0;
         let putQBytes = 0;
+        let bufPool = [];
         let MAX_PUT_Q_BYTES = ${Math.max(64, eng.specProfile?.workerBudgetMb || 128)} * 1024 * 1024;
         let MAX_PUT_Q_COUNT = ${Math.max(6, eng.specProfile?.workerMaxCount || 12)};
+        function borrowSlot(need) {
+          while (bufPool.length > 0) {
+            const s = bufPool.pop();
+            if (s && s.byteLength >= need && s.byteLength <= need * 2) return s;
+          }
+          return new Uint8Array(need);
+        }
+        function releaseSlot(s) {
+          if (s && bufPool.length < 3) bufPool.push(s);
+        }
+        function closeJobBmp(j) {
+          if (j && j.bmp) { try { j.bmp.close(); } catch {} j.bmp = null; }
+        }
         function drain() {
           while (inFlightPut < 3 && putQ.length > 0) {
             const job = putQ.shift();
             if (!job) break;
-            putQBytes = Math.max(0, putQBytes - (job.rawBuf ? job.rawBuf.byteLength : 0));
-            inFlightPut++;
-            fetch(job.url + '/engine/cache/put?hash=' + job.hashHex + '&w=' + job.w + '&h=' + job.h, {
-              method: 'POST',
-              body: job.rawBuf
-            })
-              .then((res) => {
-                self.postMessage({ op: 'putDone', hashHex: job.hashHex, ok: Boolean(res && res.ok) });
-              })
-              .catch(() => {
+            putQBytes = Math.max(0, putQBytes - (job.estBytes || 0));
+            const bmp = job.bmp;
+            job.bmp = null;
+            let slot = null;
+            try {
+              if (!bmp || bmp.width < 16 || bmp.height < 16) {
+                try { bmp && bmp.close(); } catch {}
                 self.postMessage({ op: 'putDone', hashHex: job.hashHex, ok: false });
-              })
-              .finally(() => {
+                continue;
+              }
+              const w = bmp.width, h = bmp.height;
+              if (!offCv) {
+                offCv = new OffscreenCanvas(w, h);
+                offCtx = offCv.getContext('2d', { willReadFrequently: true });
+              } else if (offCv.width !== w || offCv.height !== h) {
+                offCv.width = w;
+                offCv.height = h;
+              }
+              offCtx.clearRect(0, 0, w, h);
+              offCtx.drawImage(bmp, 0, 0, w, h);
+              try { bmp.close(); } catch {}
+              // CRITICAL (Electron 33 / Chromium 130): Copy into a pooled Uint8Array instead of passing
+              // getImageData().data.buffer directly to fetch(), which leaks ~17 MB per 1080p frame until OOM!
+              const need = w * h * 4;
+              const imgData = offCtx.getImageData(0, 0, w, h);
+              slot = borrowSlot(need);
+              const view = slot.byteLength === need ? slot : slot.subarray(0, need);
+              view.set(imgData.data);
+              inFlightPut++;
+              const heldSlot = slot;
+              slot = null;
+              // CRITICAL (Electron 33 / Chromium 130): Use XMLHttpRequest instead of fetch() for binary POSTs!
+              // fetch() retains 2x body size (~16.4 MB per 1080p frame!) permanently in Blink until worker.terminate().
+              const xhr = new XMLHttpRequest();
+              let done = false;
+              const finishPut = (ok) => {
+                if (done) return;
+                done = true;
+                xhr.onload = xhr.onerror = xhr.onabort = null;
+                releaseSlot(heldSlot);
+                self.postMessage({ op: 'putDone', hashHex: job.hashHex, ok: Boolean(ok) });
                 inFlightPut = Math.max(0, inFlightPut - 1);
                 drain();
-              });
+              };
+              xhr.open('POST', job.url + '/engine/cache/put?hash=' + job.hashHex + '&w=' + w + '&h=' + h);
+              xhr.onload = () => finishPut(xhr.status >= 200 && xhr.status < 300);
+              xhr.onerror = () => finishPut(false);
+              xhr.onabort = () => finishPut(false);
+              xhr.send(view);
+            } catch {
+              try { bmp && bmp.close(); } catch {}
+              if (slot) releaseSlot(slot);
+              self.postMessage({ op: 'putDone', hashHex: job.hashHex, ok: false });
+            }
           }
         }
         self.onmessage = async (ev) => {
@@ -1275,8 +1559,9 @@
             return;
           }
           if (msg.op === 'purge') {
-            putQ.length = 0;
+            while (putQ.length > 0) closeJobBmp(putQ.pop());
             putQBytes = 0;
+            bufPool.length = 0;
             if (offCv) { offCv.width = 1; offCv.height = 1; }
             return;
           }
@@ -1293,26 +1578,16 @@
                 self.postMessage({ op: 'putDone', hashHex: msg.hashHex, ok: false });
                 return;
               }
-              const w = bmp.width, h = bmp.height;
-              if (!offCv) {
-                offCv = new OffscreenCanvas(w, h);
-                offCtx = offCv.getContext('2d', { willReadFrequently: true });
-              } else if (offCv.width !== w || offCv.height !== h) {
-                offCv.width = w;
-                offCv.height = h;
-              }
-              offCtx.clearRect(0, 0, w, h);
-              offCtx.drawImage(bmp, 0, 0, w, h);
-              try { bmp.close(); } catch {}
-              const rawBuf = offCtx.getImageData(0, 0, w, h).data.buffer;
+              const estBytes = bmp.width * bmp.height * 4;
               // Hard byte/count cap so putQ can NEVER blow up renderer/worker memory (-36861 OOM!)
-              while (putQ.length > 0 && (putQ.length >= MAX_PUT_Q_COUNT || putQBytes + rawBuf.byteLength > MAX_PUT_Q_BYTES)) {
+              while (putQ.length > 0 && (putQ.length >= MAX_PUT_Q_COUNT || putQBytes + estBytes > MAX_PUT_Q_BYTES)) {
                 const dropped = putQ.shift();
-                putQBytes = Math.max(0, putQBytes - (dropped.rawBuf ? dropped.rawBuf.byteLength : 0));
+                putQBytes = Math.max(0, putQBytes - (dropped.estBytes || 0));
+                closeJobBmp(dropped);
                 self.postMessage({ op: 'putDone', hashHex: dropped.hashHex, ok: false });
               }
-              putQ.push({ url: msg.url, hashHex: msg.hashHex, w, h, rawBuf });
-              putQBytes += rawBuf.byteLength;
+              putQ.push({ url: msg.url, hashHex: msg.hashHex, estBytes, bmp });
+              putQBytes += estBytes;
               drain();
             } catch {
               try { bmp && bmp.close(); } catch {}
@@ -1449,8 +1724,8 @@
 
     function getHotRingBudgetBytes() {
       const prof = eng.specProfile || computeSpecProfile(eng.sysInfo, eng.health?.gpu, glAccel.rendererName);
-      const userCapMb = Math.max(64, Math.round((tl.chiGraphics?.ramCacheMb || prof.recRamCacheMb) * 0.03));
-      const maxRingMb = Math.max(64, Math.min(prof.hotRingMb, userCapMb));
+      const userCapMb = Math.max(96, Math.round((tl.chiGraphics?.ramCacheMb || prof.recRamCacheMb) * 0.08));
+      const maxRingMb = Math.max(80, Math.min(prof.hotRingMb, userCapMb));
       return maxRingMb * 1024 * 1024;
     }
 
@@ -1494,19 +1769,22 @@
           if (!job) break;
           hw.inFlightPut++;
           // Pass w = paddedBytes/4, h = 1 so w*h*4 == byteLength matches Rust engine invariants!
-          fetch(`${eng.url}/engine/cache/put?hash=${job.hashHex}&w=${job.paddedBytes >> 2}&h=1`, {
-            method: 'POST',
-            body: job.buf,
-          })
-            .then((res) => {
-              if (res && res.ok) eng.uploadedHashes.add(job.hashHex);
-            })
-            .catch(() => {})
-            .finally(() => {
-              eng.pendingUploadHashes.delete(job.hashHex);
-              hw.inFlightPut = Math.max(0, hw.inFlightPut - 1);
-              drainHwPuts();
-            });
+          const xhr = new XMLHttpRequest();
+          let done = false;
+          const finishHw = (ok) => {
+            if (done) return;
+            done = true;
+            xhr.onload = xhr.onerror = xhr.onabort = null;
+            if (ok) eng.uploadedHashes.add(job.hashHex);
+            eng.pendingUploadHashes.delete(job.hashHex);
+            hw.inFlightPut = Math.max(0, hw.inFlightPut - 1);
+            drainHwPuts();
+          };
+          xhr.open('POST', `${eng.url}/engine/cache/put?hash=${job.hashHex}&w=${job.paddedBytes >> 2}&h=1`);
+          xhr.onload = () => finishHw(xhr.status >= 200 && xhr.status < 300);
+          xhr.onerror = () => finishHw(false);
+          xhr.onabort = () => finishHw(false);
+          xhr.send(job.buf);
         }
       }
 
@@ -1792,19 +2070,22 @@
         const job = eng.putQueue.shift();
         if (!job) break;
         eng.inFlightPut++;
-        fetch(`${eng.url}/engine/cache/put?hash=${job.hashHex}&w=${job.w}&h=${job.h}`, {
-          method: 'POST',
-          body: job.rawBuf,
-        })
-          .then((res) => {
-            if (res && res.ok) eng.uploadedHashes.add(job.hashHex);
-          })
-          .catch(() => {})
-          .finally(() => {
-            eng.pendingUploadHashes.delete(job.hashHex);
-            eng.inFlightPut = Math.max(0, eng.inFlightPut - 1);
-            drainPutQueue();
-          });
+        const xhr = new XMLHttpRequest();
+        let done = false;
+        const finishLeg = (ok) => {
+          if (done) return;
+          done = true;
+          xhr.onload = xhr.onerror = xhr.onabort = null;
+          if (ok) eng.uploadedHashes.add(job.hashHex);
+          eng.pendingUploadHashes.delete(job.hashHex);
+          eng.inFlightPut = Math.max(0, eng.inFlightPut - 1);
+          drainPutQueue();
+        };
+        xhr.open('POST', `${eng.url}/engine/cache/put?hash=${job.hashHex}&w=${job.w}&h=${job.h}`);
+        xhr.onload = () => finishLeg(xhr.status >= 200 && xhr.status < 300);
+        xhr.onerror = () => finishLeg(false);
+        xhr.onabort = () => finishLeg(false);
+        xhr.send(job.rawBuf);
       }
     }
 
@@ -1852,7 +2133,10 @@
       try {
         eng.readbackCtx.clearRect(0, 0, w, h);
         eng.readbackCtx.drawImage(bmp, 0, 0, w, h);
-        const rawBuf = eng.readbackCtx.getImageData(0, 0, w, h).data.buffer;
+        const need = w * h * 4;
+        const imgData = eng.readbackCtx.getImageData(0, 0, w, h);
+        const rawBuf = new Uint8Array(need);
+        rawBuf.set(imgData.data);
         eng.putQueue.push({ hashHex, w, h, rawBuf });
         drainPutQueue();
       } catch {
@@ -2204,7 +2488,7 @@
       // (prevents sub-frame rAF timestamps like 1.045s past a 1.039s clip end from leaving frame 31 as a false uncached gap!).
       const evalTime = this.isPlaying ? (frameIdx / fps) : timeSec;
       const total = ensureFrameArrays();
-      const { hashHex, activeVisualCount } = computeFrameHashInfo(this, frameIdx, evalTime);
+      const { hashHex, activeVisualCount } = computeFrameHashInfo(this, frameIdx, this.isPlaying ? null : evalTime);
 
       if (frameIdx < total) {
         const prevHash = eng.frameHashes[frameIdx];
@@ -2293,7 +2577,7 @@
       let anyVideoNotReady = false;
       let anyVideoMidSeekNoFrame = false;
       const syncTol = this.isPlaying ? 0.35 : 0.14;
-      const checkVideosReady = (clipsArr, tSec, depth = 0) => {
+      const checkVideosReady = (clipsArr, tSec, depth = 0, parentRev = false) => {
         if (!Array.isArray(clipsArr) || depth > 5 || anyVideoNotReady) return;
         for (let i = 0; i < clipsArr.length; i++) {
           const c = clipsArr[i];
@@ -2309,14 +2593,15 @@
                   ? ((c.trimIn || 0) + Math.max(0, c.duration - pLt) * pSpd)
                   : ((c.trimIn || 0) + pLt * pSpd));
               const clampedNt = Math.max(0, Math.min(Math.max(0.01, pc.comp?.duration || 3600), nt));
-              checkVideosReady(pc.clips, clampedNt, depth + 1);
+              checkVideosReady(pc.clips, clampedNt, depth + 1, Boolean(parentRev) !== Boolean(c.reversed));
               if (anyVideoNotReady) return;
             }
             continue;
           }
           if (c.kind !== 'video') continue;
-          const v = this.clipMediaEls?.get(c.id);
           const speed = Math.max(0.1, Math.min(8.0, c.speed || 1));
+          const effRev = Boolean(parentRev) !== Boolean(c.reversed);
+          const v = this.clipMediaEls?.get(c.id);
           const maxSrcDur = Math.max(0.05, c.sourceDuration || (v?.duration > 0 && Number.isFinite(v.duration) ? v.duration : 3600));
           const rawTargetSrcT = c.freezeFrame
             ? (c.freezeTime ?? c.trimIn ?? 0)
@@ -2324,6 +2609,15 @@
               ? Math.max(0, (c.trimIn || 0) + Math.max(0, c.duration - (tSec - c.start)) * speed)
               : Math.max(0, (c.trimIn || 0) + (tSec - c.start) * speed));
           const targetSrcT = Math.max(0, Math.min(maxSrcDur - 0.04, rawTargetSrcT));
+          if (eng.shouldUseRustVideo(c, effRev)) {
+            const { w: rw, h: rh } = this.getRenderDims(false);
+            if (!eng.hasRustVideoFrame(c, targetSrcT, rw, rh)) {
+              eng.fetchRustVideoFrame(c, targetSrcT, rw, rh, effRev ? -1 : 1);
+              anyVideoNotReady = true;
+              return;
+            }
+            continue;
+          }
           const rawCt = v?.currentTime ?? -1;
           const rVfcT = v?._chiLastMediaTime;
           const vidT = (typeof rVfcT === 'number' && rVfcT >= 0 && Math.abs(rVfcT - rawCt) < 0.25) ? rVfcT : rawCt;
@@ -2358,6 +2652,7 @@
       }
 
       // Render fresh frame via existing WebGPU/WebGL2/Three.js compositor!
+      tl._rustRevFrameMiss = false;
       const tUncached0 = performance.now();
       safeOrigRenderFrameAt(evalTime, false);
       const uncachedMs = performance.now() - tUncached0;
@@ -2371,25 +2666,72 @@
       const isEditingWhilePaused = !this.isPlaying && ((performance.now() - eng.lastUserActivityTs < 280) || tl._dragging || tl._scrubbing || tl._draggingKf || tl._canvasDrag);
       const needsCompositeCache = activeVisualCount >= 2 || eng.hasAnyEffectOrCompositeAt(timeSec);
       const skipPlainLiveCache = !needsCompositeCache;
-      const shouldCacheNow = !anyVideoNotReady && !skipPlainLiveCache && !tl._drawingShape && !tl._isAdjustingFx && !isEditingWhilePaused && this.compCanvas;
+      const shouldCacheNow = !anyVideoNotReady && !tl._rustRevFrameMiss && !skipPlainLiveCache && !tl._drawingShape && !tl._isAdjustingFx && !isEditingWhilePaused && this.compCanvas;
       if (shouldCacheNow) {
         cacheRenderedFrame(hashHex, this.compCanvas, frameIdx, false);
       }
     };
 
     // After Effects Sequential Frame-Accurate Caching Playback Helpers (used by timeline-studio.js startLoop!)
-    eng.isFrameVoid = function (frameIdx) {
+    function getMemoizedFrameMeta(frameIdx) {
+      const scaleKey = tl.previewScale || 0.5;
+      if (eng.hashesDirty || eng._metaCacheScale !== scaleKey || eng._metaCacheCompId !== tl.activeCompId) {
+        if (eng.frameMetaCache) eng.frameMetaCache.clear();
+        eng._metaCacheScale = scaleKey;
+        eng._metaCacheCompId = tl.activeCompId;
+      }
+      let meta = eng.frameMetaCache?.get(frameIdx);
+      if (meta) return meta;
       const info = computeFrameHashInfo(tl, frameIdx);
-      return info.activeVisualCount === 0;
+      const fps = Math.max(1, tl.comp.fps || 30);
+      const needsCache = info.activeVisualCount > 0
+        && (info.activeVisualCount >= 2 || eng.hasAnyEffectOrCompositeAt(frameIdx / fps));
+      meta = { hashHex: info.hashHex, activeVisualCount: info.activeVisualCount, needsCache };
+      if (eng.frameMetaCache && eng.frameMetaCache.size < 4096) {
+        eng.frameMetaCache.set(frameIdx, meta);
+      }
+      return meta;
+    }
+
+    eng.getFrameCacheState = function (frameIdx) {
+      const meta = getMemoizedFrameMeta(frameIdx);
+      const isVoid = meta.activeVisualCount === 0;
+      if (!tl.chiGraphics?.cacheEnabled) {
+        return { isVoid, needsCache: false, isCached: false, hashHex: meta.hashHex, activeVisualCount: meta.activeVisualCount };
+      }
+      if (isVoid) {
+        return { isVoid: true, needsCache: false, isCached: true, hashHex: meta.hashHex, activeVisualCount: 0 };
+      }
+      const isCached = eng.hotBitmaps.has(meta.hashHex)
+        || hasInRustOrPending(meta.hashHex)
+        || (frameIdx >= 0 && frameIdx < eng.frameTiers.length
+          && eng.frameHashes[frameIdx] === meta.hashHex
+          && eng.frameTiers[frameIdx] >= 1);
+      return { isVoid: false, needsCache: meta.needsCache, isCached, hashHex: meta.hashHex, activeVisualCount: meta.activeVisualCount };
+    };
+
+    eng.isFrameVoid = function (frameIdx) {
+      return getMemoizedFrameMeta(frameIdx).activeVisualCount === 0;
+    };
+    eng.needsCacheAt = function (frameIdx) {
+      if (!tl.chiGraphics?.cacheEnabled) return false;
+      return getMemoizedFrameMeta(frameIdx).needsCache;
+    };
+    eng.markVoidFrameCached = function (frameIdx) {
+      const total = ensureFrameArrays();
+      if (frameIdx < 0 || frameIdx >= total) return false;
+      const meta = getMemoizedFrameMeta(frameIdx);
+      if (meta.activeVisualCount !== 0) return false;
+      if (meta.hashHex) {
+        eng.frameHashes[frameIdx] = meta.hashHex;
+        eng.frameActive[frameIdx] = 0;
+        eng.renderedVoidHashes.add(meta.hashHex);
+        eng.frameTiers[frameIdx] = 2;
+      }
+      return true;
     };
     eng.isFrameCached = function (frameIdx) {
-      if (!tl.chiGraphics?.cacheEnabled) return false;
-      const info = computeFrameHashInfo(tl, frameIdx);
-      if (info.activeVisualCount === 0) return true;
-      if (eng.hotBitmaps.has(info.hashHex) || hasInRustOrPending(info.hashHex)) return true;
-      return frameIdx >= 0 && frameIdx < eng.frameTiers.length
-        && eng.frameHashes[frameIdx] === info.hashHex
-        && eng.frameTiers[frameIdx] >= 1;
+      return eng.getFrameCacheState(frameIdx).isCached;
     };
 
     eng.hasAnyEffectOrCompositeAt = function (timeSec) {
@@ -2426,7 +2768,7 @@
       if (tl.clipMediaEls) {
         for (const el of tl.clipMediaEls.values()) if (el && el.tagName === 'VIDEO') curVidCount++;
       }
-      const visit = (clipsArr, tracksArr, tSec, winEnd, depth = 0, isUpcoming = false) => {
+      const visit = (clipsArr, tracksArr, tSec, winEnd, depth = 0, isUpcoming = false, parentRev = false) => {
         if (!Array.isArray(clipsArr) || depth > 5) return;
         for (let i = 0; i < clipsArr.length; i++) {
           const c = clipsArr[i];
@@ -2439,11 +2781,24 @@
             if (pc) {
               const spd = Math.max(0.1, Math.min(8.0, c.speed || 1));
               const localStart = Math.max(0, tSec - c.start);
-              const nt = (c.trimIn || 0) + localStart * spd;
-              const nEnd = (c.trimIn || 0) + Math.min(c.duration, winEnd - c.start) * spd;
-              visit(pc.clips, pc.tracks, nt, nEnd, depth + 1, upcoming);
+              const nt = c.reversed
+                ? ((c.trimIn || 0) + Math.max(0, c.duration - Math.min(c.duration, winEnd - c.start)) * spd)
+                : ((c.trimIn || 0) + localStart * spd);
+              const nEnd = c.reversed
+                ? ((c.trimIn || 0) + Math.max(0, c.duration - localStart) * spd)
+                : ((c.trimIn || 0) + Math.min(c.duration, winEnd - c.start) * spd);
+              visit(pc.clips, pc.tracks, nt, nEnd, depth + 1, upcoming, Boolean(parentRev) !== Boolean(c.reversed));
             }
           } else if (c.kind === 'video') {
+            const effRev = Boolean(parentRev) !== Boolean(c.reversed);
+            if (effRev && eng.canServeRustReverse(c)) {
+              const spd = Math.max(0.1, Math.min(8.0, c.speed || 1));
+              const maxSrc = Math.max(0.05, c.sourceDuration || 3600);
+              const targetT = Math.max(0, Math.min(maxSrc - 0.04, c.reversed ? ((c.trimIn || 0) + c.duration * spd) : ((c.trimIn || 0) + Math.max(0, tSec - c.start) * spd)));
+              const dims = tl.getRenderDims(false);
+              eng.prefetchRustVideo(c, targetT, dims.w, dims.h, -1);
+              continue;
+            }
             let v = tl.clipMediaEls?.get(c.id);
             if (!v) {
               if (upcoming && curVidCount >= maxHot) continue;
@@ -2474,13 +2829,14 @@
 
     eng.hasHeavyEffectsAt = function (timeSec) {
       let activeFxCount = 0;
-      const scan = (clipsArr, tracksArr, tSec, depth = 0) => {
+      const scan = (clipsArr, tracksArr, tSec, depth = 0, parentRev = false) => {
         if (!Array.isArray(clipsArr) || depth > 5) return false;
         for (let i = 0; i < clipsArr.length; i++) {
           const c = clipsArr[i];
           if (c.kind === 'audio' || tSec < c.start || tSec >= c.start + c.duration) continue;
           const trk = tracksArr?.find((t) => t.id === c.trackId);
           if (!trk || !trk.visible) continue;
+          if (c.reversed || c.timeRemapEnabled || (c.kind === 'video' && parentRev)) return true;
           if (c.motionBlur && tl.comp.motionBlur) return true;
           if (c.kind === 'model3d') return true;
           if (c.kind === 'precomp' && c.preCompId) {
@@ -2489,7 +2845,7 @@
               const spd = Math.max(0.1, Math.min(8.0, c.speed || 1));
               const lt = tSec - c.start;
               const nt = Math.max(0, Math.min(Math.max(0.01, pc.comp?.duration || 3600), (c.reversed ? (c.trimIn || 0) + Math.max(0, c.duration - lt) * spd : (c.trimIn || 0) + lt * spd)));
-              if (scan(pc.clips, pc.tracks, nt, depth + 1)) return true;
+              if (scan(pc.clips, pc.tracks, nt, depth + 1, Boolean(parentRev) !== Boolean(c.reversed))) return true;
               // Nested precomps with active video + effects always benefit from sequential frame-accurate pass 1 caching
               if (Array.isArray(pc.clips) && pc.clips.some((sc) => sc.kind === 'video' || sc.kind === 'adjustment')) activeFxCount++;
             }
@@ -2506,18 +2862,19 @@
         }
         return false;
       };
-      if (scan(tl.clips, tl.tracks, timeSec, 0)) return true;
+      if (scan(tl.clips, tl.tracks, timeSec, 0, false)) return true;
       return activeFxCount >= 2;
     };
 
     eng.isDefinitelyHeavyAt = function (timeSec) {
-      const scan = (clipsArr, tracksArr, tSec, depth = 0) => {
+      const scan = (clipsArr, tracksArr, tSec, depth = 0, parentRev = false) => {
         if (!Array.isArray(clipsArr) || depth > 5) return false;
         for (let i = 0; i < clipsArr.length; i++) {
           const c = clipsArr[i];
           if (c.kind === 'audio' || tSec < c.start || tSec >= c.start + c.duration) continue;
           const trk = tracksArr?.find((t) => t.id === c.trackId);
           if (!trk || !trk.visible) continue;
+          if (c.reversed || c.timeRemapEnabled || (c.kind === 'video' && parentRev)) return true;
           if (c.motionBlur && tl.comp.motionBlur) return true;
           if (c.kind === 'model3d') return true;
           if (c.kind === 'precomp' && c.preCompId) {
@@ -2526,7 +2883,7 @@
               const spd = Math.max(0.1, Math.min(8.0, c.speed || 1));
               const lt = tSec - c.start;
               const nt = Math.max(0, Math.min(Math.max(0.01, pc.comp?.duration || 3600), (c.reversed ? (c.trimIn || 0) + Math.max(0, c.duration - lt) * spd : (c.trimIn || 0) + lt * spd)));
-              if (scan(pc.clips, pc.tracks, nt, depth + 1)) return true;
+              if (scan(pc.clips, pc.tracks, nt, depth + 1, Boolean(parentRev) !== Boolean(c.reversed))) return true;
             }
           }
           if (Array.isArray(c.effects)) {
@@ -2540,12 +2897,14 @@
         }
         return false;
       };
-      return scan(tl.clips, tl.tracks, timeSec, 0);
+      return scan(tl.clips, tl.tracks, timeSec, 0, false);
     };
 
-    eng.seekAllVideosToTime = async function (timeSec) {
+    eng.seekAllVideosToTime = async function (timeSec, maxWaitMs = 1000) {
       const waits = [];
-      const visit = (clipsArr, tSec, depth = 0) => {
+      const rustWaits = [];
+      const perVidCap = Math.max(250, Math.min(2000, maxWaitMs));
+      const visit = (clipsArr, tSec, depth = 0, parentRev = false) => {
         if (!Array.isArray(clipsArr) || depth > 5) return;
         for (let i = 0; i < clipsArr.length; i++) {
           const c = clipsArr[i];
@@ -2560,42 +2919,141 @@
                 : (c.reversed
                   ? ((c.trimIn || 0) + Math.max(0, c.duration - lt) * spd)
                   : ((c.trimIn || 0) + lt * spd));
-              visit(pc.clips, Math.max(0, Math.min(Math.max(0.01, pc.comp?.duration || 3600), nt)), depth + 1);
+              visit(pc.clips, Math.max(0, Math.min(Math.max(0.01, pc.comp?.duration || 3600), nt)), depth + 1, Boolean(parentRev) !== Boolean(c.reversed));
             }
             continue;
           }
           if (c.kind !== 'video') continue;
-          const v = tl.ensureClipMediaElement ? tl.ensureClipMediaElement(c) : tl.clipMediaEls?.get(c.id);
-          if (!v || v.error) continue;
           const speed = Math.max(0.1, Math.min(8.0, c.speed || 1));
           const lt = tSec - c.start;
-          const maxSrc = Math.max(0.05, c.sourceDuration || (v.duration > 0 && Number.isFinite(v.duration) ? v.duration : 100));
+          const effRev = Boolean(parentRev) !== Boolean(c.reversed);
+          const maxSrc = Math.max(0.05, c.sourceDuration || 100);
           const targetT = c.freezeFrame
             ? (c.freezeTime ?? c.trimIn ?? 0)
             : (c.reversed
               ? Math.max(0, Math.min(maxSrc - 0.04, (c.trimIn || 0) + Math.max(0, c.duration - lt) * speed))
               : Math.max(0, Math.min(maxSrc - 0.04, (c.trimIn || 0) + lt * speed)));
+          if (eng.shouldUseRustVideo(c, effRev)) {
+            const dims = tl.getRenderDims(false);
+            rustWaits.push(eng.fetchRustVideoFrame(c, targetT, dims.w, dims.h, effRev ? -1 : 1));
+            continue;
+          }
+          const v = tl.ensureClipMediaElement ? tl.ensureClipMediaElement(c) : tl.clipMediaEls?.get(c.id);
+          if (!v || v.error) continue;
+          if (v.preload === 'metadata') v.preload = 'auto';
+          if (v.readyState === 0 && v.src && !v._chiNudgedLoad) {
+            v._chiNudgedLoad = true;
+            try { v.load(); } catch {}
+          }
           if (!v.paused) try { v.pause(); } catch {}
-          if (Math.abs(v.currentTime - targetT) > 0.016 || v.readyState < 2) {
+          if (Math.abs(v.currentTime - targetT) > 0.016 || v.readyState < 2 || v.seeking) {
             waits.push(new Promise((resolve) => {
               let done = false;
-              const fin = () => { if (!done) { done = true; v.removeEventListener('seeked', fin); resolve(); } };
-              v.addEventListener('seeked', fin, { once: true });
-              try { v.currentTime = targetT; } catch { fin(); }
-              setTimeout(fin, 140);
+              let timer = 0;
+              const fin = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                v.removeEventListener('seeked', onSeeked);
+                v.removeEventListener('canplay', onCanPlay);
+                v.removeEventListener('loadeddata', onCanPlay);
+                v.removeEventListener('error', fin);
+                if (v.readyState >= 2) v._chiLastMediaTime = v.currentTime;
+                resolve();
+              };
+              const onCanPlay = () => {
+                if (v.readyState >= 2 && !v.seeking && Math.abs(v.currentTime - targetT) <= 0.08) fin();
+              };
+              const onSeeked = () => {
+                if (v.readyState >= 2) {
+                  v._chiLastMediaTime = v.currentTime;
+                  fin();
+                } else {
+                  v.addEventListener('canplay', onCanPlay);
+                  v.addEventListener('loadeddata', onCanPlay);
+                }
+              };
+              v.addEventListener('seeked', onSeeked);
+              v.addEventListener('error', fin, { once: true });
+              try {
+                if (Math.abs(v.currentTime - targetT) > 0.016) v.currentTime = targetT;
+                else if (v.readyState >= 2 && !v.seeking) { fin(); return; }
+                else {
+                  v.addEventListener('canplay', onCanPlay);
+                  v.addEventListener('loadeddata', onCanPlay);
+                }
+              } catch { fin(); return; }
+              timer = setTimeout(fin, perVidCap);
             }));
+          } else {
+            v._chiLastMediaTime = v.currentTime;
           }
         }
       };
       try {
-        visit(tl.clips, timeSec, 0);
-        if (waits.length > 0) {
-          await Promise.race([
-            Promise.all(waits),
-            new Promise((resolve) => setTimeout(resolve, 220)),
-          ]);
-        }
+        visit(tl.clips, timeSec, 0, false);
+        const all = [];
+        if (rustWaits.length > 0) all.push(Promise.all(rustWaits));
+        if (waits.length > 0) all.push(Promise.race([Promise.all(waits), new Promise((resolve) => setTimeout(resolve, perVidCap + 120))]));
+        if (all.length > 0) await Promise.all(all);
       } catch {}
+    };
+
+    // Guaranteed no-drop async capture for AE Sequential Caching Pass (never skips a frame — and NEVER caches a missed black frame!)
+    eng.renderAndCacheFrameSyncAsync = async function (timeSec, frameIdx) {
+      tl._lastPlayHeartbeatTs = performance.now();
+      const total = ensureFrameArrays();
+      const { hashHex, activeVisualCount } = computeFrameHashInfo(tl, frameIdx);
+      tl._rustRevFrameMiss = false;
+      const t0 = performance.now();
+      safeOrigRenderFrameAt(timeSec, false);
+      if (tl._rustRevFrameMiss) {
+        // Retry once after awaiting video decode so we NEVER poison the green cache bar with a black missed frame!
+        await eng.seekAllVideosToTime(timeSec, 1200);
+        tl._rustRevFrameMiss = false;
+        safeOrigRenderFrameAt(timeSec, false);
+      }
+      const ms = performance.now() - t0;
+      const missedRustFrame = Boolean(tl._rustRevFrameMiss);
+      tl._uncachedRenderMs = tl._uncachedRenderMs ? (tl._uncachedRenderMs * 0.6 + ms * 0.4) : ms;
+      if (frameIdx >= 0 && frameIdx < total) {
+        eng.frameHashes[frameIdx] = hashHex;
+        eng.frameActive[frameIdx] = activeVisualCount > 0 ? 1 : 0;
+      }
+      if (missedRustFrame) {
+        return ms;
+      }
+      if (activeVisualCount > 0 && tl.compCanvas && tl.chiGraphics?.cacheEnabled) {
+        const w = tl.compCanvas.width, h = tl.compCanvas.height;
+        if (w >= 16 && h >= 16 && typeof createImageBitmap === 'function') {
+          try {
+            const bmp = await createImageBitmap(tl.compCanvas);
+            storeHotBitmap(hashHex, bmp, false);
+            if (frameIdx >= 0 && frameIdx < eng.frameTiers.length && eng.frameHashes[frameIdx] === hashHex) {
+              eng.frameTiers[frameIdx] = 2;
+            }
+            if (eng.connected && !eng.uploadedHashes.has(hashHex) && !eng.pendingUploadHashes.has(hashHex)) {
+              // Wait for a worker queue slot BEFORE uploading so Pass 1 never silently drops frames from Rust LZ4 cache!
+              if (eng.workerPutPending >= 8 && typeof eng.waitForPutSlot === 'function') {
+                await eng.waitForPutSlot(6);
+              }
+              uploadBitmapToRustIdle(hashHex, bmp, true);
+            }
+            const now = performance.now();
+            if (now - eng.lastRulerCacheDrawTs > 65) {
+              eng.lastRulerCacheDrawTs = now;
+              if (typeof tl.drawRulerCacheOnly === 'function') tl.drawRulerCacheOnly();
+              else tl.drawRuler();
+            }
+          } catch {}
+        } else {
+          cacheRenderedFrame(hashHex, tl.compCanvas, frameIdx, true);
+        }
+      } else if (hashHex) {
+        eng.renderedVoidHashes.add(hashHex);
+        if (frameIdx >= 0 && frameIdx < total) eng.frameTiers[frameIdx] = 2;
+      }
+      return ms;
     };
 
     eng.renderAndCacheFrameSync = function (timeSec, frameIdx) {
@@ -2623,28 +3081,26 @@
     // ------------------------------------------------------------------------
     // E) Accurate 3px Green (RAM) / Blue (Disk) Cache Bar on #tl-ruler-canvas!
     // ------------------------------------------------------------------------
-    const origDrawRuler = tl.drawRuler.bind(tl);
-    tl.drawRuler = function (...args) {
-      origDrawRuler(...args);
-      if (!this.chiGraphics.cacheEnabled) return;
+    function paintRulerCacheBar() {
+      if (!tl.chiGraphics.cacheEnabled) return;
       const canvas = document.getElementById('tl-ruler-canvas');
       const scroll = document.getElementById('tl-tracks-scroll');
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
       const vpW = canvas.width;
       const scrollLeft = scroll ? scroll.scrollLeft : 0;
-      const fps = Math.max(1, this.comp.fps || 30);
+      const fps = Math.max(1, tl.comp.fps || 30);
       const total = eng.frameTiers.length;
       if (total === 0) return;
 
       const isWhite = (document.body.dataset.chiTheme || 'dark') === 'white';
       const colRam = isWhite ? '#16a34a' : '#3fd18a';
       const colDisk = isWhite ? '#2563eb' : '#42a5f5';
-
-      const f0 = Math.max(0, Math.floor((scrollLeft / this.pxPerSec) * fps));
-      const f1 = Math.min(total - 1, Math.ceil(((scrollLeft + vpW) / this.pxPerSec) * fps));
+      const f0 = Math.max(0, Math.floor((scrollLeft / tl.pxPerSec) * fps));
+      const f1 = Math.min(total - 1, Math.ceil(((scrollLeft + vpW) / tl.pxPerSec) * fps));
       if (f1 < f0) return;
 
+      ctx.clearRect(0, 0, vpW, 3);
       let runTier = 0;
       let runX0 = 0;
       const flush = (x1) => {
@@ -2654,14 +3110,21 @@
       };
       for (let f = f0; f <= f1; f++) {
         const tier = eng.frameTiers[f];
-        const x = (f / fps) * this.pxPerSec - scrollLeft;
+        const x = (f / fps) * tl.pxPerSec - scrollLeft;
         if (tier !== runTier) {
           flush(x);
           runTier = tier;
           runX0 = x;
         }
       }
-      flush(((f1 + 1) / fps) * this.pxPerSec - scrollLeft);
+      flush(((f1 + 1) / fps) * tl.pxPerSec - scrollLeft);
+    }
+    tl.drawRulerCacheOnly = paintRulerCacheBar;
+
+    const origDrawRuler = tl.drawRuler.bind(tl);
+    tl.drawRuler = function (...args) {
+      origDrawRuler(...args);
+      paintRulerCacheBar();
     };
 
     // ------------------------------------------------------------------------
@@ -2822,8 +3285,9 @@
 
     async function seekBgVideosForTime(timeSec, myGen) {
       const waits = [];
+      const rustWaits = [];
       const bgOverrides = new Map();
-      const visit = (clipsArr, tSec, depth = 0) => {
+      const visit = (clipsArr, tSec, depth = 0, parentRev = false) => {
         if (!Array.isArray(clipsArr) || depth > 5) return;
         for (let i = 0; i < clipsArr.length; i++) {
           const c = clipsArr[i];
@@ -2837,16 +3301,28 @@
                 ? ((c.trimIn || 0) + Math.max(0, c.duration - pLt) * pSpd)
                 : ((c.trimIn || 0) + pLt * pSpd);
               const nt = Math.max(0, Math.min(Math.max(0.01, pc.comp?.duration || 3600), rawNt));
-              visit(pc.clips, nt, depth + 1);
+              visit(pc.clips, nt, depth + 1, Boolean(parentRev) !== Boolean(c.reversed));
             }
             continue;
           }
           if (c.kind !== 'video') continue;
+          const speed = Math.max(0.1, Math.min(8.0, c.speed || 1));
+          const lt = tSec - c.start;
+          const effRev = Boolean(parentRev) !== Boolean(c.reversed);
+          const maxSrcPre = Math.max(0.05, c.sourceDuration || 100);
+          const targetPre = c.freezeFrame
+            ? (c.freezeTime ?? c.trimIn ?? 0)
+            : (c.reversed
+              ? Math.max(0, Math.min(maxSrcPre - 0.04, (c.trimIn || 0) + Math.max(0, c.duration - lt) * speed))
+              : Math.max(0, Math.min(maxSrcPre - 0.04, (c.trimIn || 0) + lt * speed)));
+          if (effRev && eng.canServeRustReverse(c)) {
+            const { w: rw, h: rh } = tl.getRenderDims(false);
+            rustWaits.push(eng.fetchRustVideoFrame(c, targetPre, rw, rh, -1));
+            continue;
+          }
           const v = ensureBgVideoEl(c);
           if (!v) continue;
           bgOverrides.set(c.id, v);
-          const speed = Math.max(0.1, Math.min(8.0, c.speed || 1));
-          const lt = tSec - c.start;
           const maxSrc = Math.max(0.05, c.sourceDuration || (v.duration > 0 && Number.isFinite(v.duration) ? v.duration : 100));
           const targetT = c.freezeFrame
             ? (c.freezeTime ?? c.trimIn ?? 0)
@@ -2877,7 +3353,8 @@
           }
         }
       };
-      visit(tl.clips, timeSec, 0);
+      visit(tl.clips, timeSec, 0, false);
+      if (rustWaits.length > 0) await Promise.all(rustWaits);
       if (waits.length > 0) await Promise.all(waits);
       return bgOverrides;
     }
@@ -2934,18 +3411,28 @@
       const startF = Math.max(workInF, Math.min(workOutF, Math.floor(tl.playhead * fps + 1e-4)));
       const maxAhead = Math.min(60, workOutF - workInF + 1);
 
-      // 1. Prioritize forward lookahead right from the playhead (instant Play with zero stutter!)
+      // 1. Prioritize forward lookahead right from the playhead (including empty gaps -> marked green instantly with 0 RAM!)
       for (let d = 0; d < maxAhead; d++) {
         const f = startF + d;
         if (f > workOutF) break;
-        if (eng.frameActive[f] && eng.frameTiers[f] !== 2 && eng.frameHashes[f] && !eng.hotBitmaps.has(eng.frameHashes[f])) {
+        if (eng.frameTiers[f] !== 2 && eng.frameHashes[f] && !eng.hotBitmaps.has(eng.frameHashes[f])) {
+          if (!eng.frameActive[f]) {
+            eng.renderedVoidHashes.add(eng.frameHashes[f]);
+            eng.frameTiers[f] = 2;
+            continue;
+          }
           return f;
         }
       }
       // 2. Wrap around from workIn up to playhead so looped playback is also 100% green!
       const remain = Math.max(0, maxAhead - (workOutF - startF + 1));
       for (let f = workInF; f < Math.min(startF, workInF + remain); f++) {
-        if (eng.frameActive[f] && eng.frameTiers[f] !== 2 && eng.frameHashes[f] && !eng.hotBitmaps.has(eng.frameHashes[f])) {
+        if (eng.frameTiers[f] !== 2 && eng.frameHashes[f] && !eng.hotBitmaps.has(eng.frameHashes[f])) {
+          if (!eng.frameActive[f]) {
+            eng.renderedVoidHashes.add(eng.frameHashes[f]);
+            eng.frameTiers[f] = 2;
+            continue;
+          }
           return f;
         }
       }
@@ -3025,26 +3512,7 @@
     }
 
     async function seekVideosReadyForTime(timeSec) {
-      const waits = [];
-      for (let i = 0; i < tl.clips.length; i++) {
-        const c = tl.clips[i];
-        if (c.kind !== 'video' || timeSec < c.start || timeSec >= c.start + c.duration) continue;
-        const v = tl.ensureClipMediaElement ? tl.ensureClipMediaElement(c) : tl.clipMediaEls?.get(c.id);
-        if (!v) continue;
-        const speed = Math.max(0.25, Math.min(4.0, c.speed || 1));
-        const targetT = Math.max(0, Math.min((c.sourceDuration || 100) - 0.02, (c.trimIn || 0) + (timeSec - c.start) * speed));
-        if (!v.paused) try { v.pause(); } catch {}
-        if (Math.abs(v.currentTime - targetT) > 0.02 || v.readyState < 2) {
-          waits.push(new Promise((resolve) => {
-            let done = false;
-            const fin = () => { if (!done) { done = true; v.removeEventListener('seeked', fin); resolve(); } };
-            v.addEventListener('seeked', fin, { once: true });
-            try { v.currentTime = targetT; } catch { fin(); }
-            setTimeout(fin, 240);
-          }));
-        }
-      }
-      if (waits.length > 0) await Promise.all(waits);
+      return eng.seekAllVideosToTime(timeSec);
     }
 
     tl.startRamPreview = function () {
@@ -3069,7 +3537,15 @@
           eng.ramPreviewActive = false;
           return;
         }
-        while (curF <= endF && (!eng.frameActive[curF] || eng.frameTiers[curF] === 2)) curF++;
+        while (curF <= endF && eng.frameTiers[curF] === 2) curF++;
+        if (curF <= endF && !eng.frameActive[curF]) {
+          if (eng.frameHashes[curF]) eng.renderedVoidHashes.add(eng.frameHashes[curF]);
+          eng.frameTiers[curF] = 2;
+          if (curF % 6 === 0) this.drawRuler();
+          curF++;
+          requestAnimationFrame(step);
+          return;
+        }
         if (curF > endF) {
           eng.ramPreviewActive = false;
           this.drawRuler();
@@ -3152,16 +3628,19 @@
       eng.frameHashes = [];
       eng.frameActive = new Uint8Array(0);
       eng.frameTiers = new Uint8Array(0);
+      if (eng.frameMetaCache) eng.frameMetaCache.clear();
       eng.hashesDirty = true;
       releaseAllBgVideoDecoders();
       if (isProjectSwitch) {
         eng.renderedVoidHashes.clear();
+        clearRustRevCache();
         tl.invalidatePrecompCache?.();
       }
       try {
         ensureFrameArrays();
         rebuildFrameHashes();
       } catch {}
+      setTimeout(() => { try { eng.warmUpcomingCompVideos?.(); } catch {} }, 150);
     };
 
     function resetPlaybackAndEngineState(isProjectSwitch = false) {
@@ -3450,19 +3929,6 @@
         const freeDiskTxt = prof.freeDiskGb > 0 ? `Free ${Math.round(prof.freeDiskGb)} GB` : '';
 
         gfxBody.innerHTML = `
-          <div class="chi-gpu-card" style="padding:8px 10px;">
-            <div class="chi-gpu-card-top">
-              <div style="display:flex; align-items:center; gap:7px; min-width:0;">
-                <i class="ph ph-graphics-card" style="font-size:15px; color:var(--chi-accent); flex-shrink:0;"></i>
-                <span style="font-size:11.5px; font-weight:600; color:var(--tl-text-bright); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${gpuName}</span>
-              </div>
-              <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
-                <span style="font-size:9.5px; font-family:'Geist Mono',monospace; color:var(--tl-text-dim);">${prof.shortSpecLabel}</span>
-                <span class="chi-gpu-pill ${eng.connected ? 'ok' : ''}">${eng.connected ? 'Active' : 'WebGL2'}</span>
-              </div>
-            </div>
-          </div>
-
           <div class="chi-gfx-grid" style="gap:8px;">
             <label class="chi-gfx-field">
               <span class="chi-set-sec-title">GPU</span>
@@ -3520,7 +3986,7 @@
           <div class="chi-cache-panel" style="padding:10px;">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:7px; gap:8px;">
               <span class="chi-set-sec-title" style="margin:0;">Cache</span>
-              <span style="font-size:10px; font-family:'Geist Mono',monospace; color:var(--chi-accent);">
+              <span style="font-size:10px; font-family:'Geist Mono',monospace; color:var(--tl-text); opacity:0.85;">
                 RAM ${ramUsedMb}M/${fmtRamGb(curRamMb)} · Disk ${diskUsedGb}/${curDiskGb}G
               </span>
             </div>
@@ -3545,9 +4011,7 @@
               <div>
                 <div style="display:flex; justify-content:space-between; align-items:center; font-size:10px; color:var(--tl-text); margin-bottom:3px;">
                   <span>Disk</span>
-                  <div style="display:inline-flex; gap:3px;">
-                    ${[8, 25, 50, 100].map((g) => `<button type="button" class="tl-btn" data-disk-preset="${g}" style="height:17px; padding:0 4px; font-size:9px; font-family:'Geist Mono',monospace; ${curDiskGb === g ? 'border-color:var(--chi-accent);color:var(--chi-accent);' : ''}">${g}</button>`).join('')}
-                  </div>
+                  <span style="font-size:9.5px; font-family:'Geist Mono',monospace; color:var(--tl-text-dim);">${freeDiskTxt}</span>
                 </div>
                 <div style="display:flex; align-items:center; gap:4px;" title="${freeDiskTxt}">
                   <input id="chi-gfx-disk-gb" class="tl-input" type="number" min="1" max="4096" step="1" value="${curDiskGb}" style="flex:1; height:24px; font-family:'Geist Mono',monospace; text-align:right;">
@@ -3600,14 +4064,6 @@
             } catch {}
           };
         }
-        gfxBody.querySelectorAll('[data-disk-preset]').forEach((btn) => {
-          btn.onclick = () => {
-            const gb = parseInt(btn.dataset.diskPreset, 10) || 8;
-            this.applyChiGraphics({ diskCacheMb: gb * 1024 });
-            renderGfxBody();
-          };
-        });
-
         const ramEl = gfxBody.querySelector('#chi-gfx-ram');
         const ramMbEl = gfxBody.querySelector('#chi-gfx-ram-mb');
         const ramLblEl = gfxBody.querySelector('#chi-gfx-ram-lbl');
@@ -3692,6 +4148,7 @@
         for (const bmp of eng.hotBitmaps.values()) { try { bmp.close(); } catch {} }
         eng.hotBitmaps.clear();
         eng.renderedVoidHashes.clear();
+        clearRustRevCache();
         eng.hotOrder.length = 0;
         eng.hotBytes = 0;
         eng.inFlightGet.clear();

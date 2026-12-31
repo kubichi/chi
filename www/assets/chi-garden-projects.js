@@ -223,7 +223,6 @@
           return `
             <div class="chi-proj-tab ${active ? 'active' : ''}" data-ptab="${esc(p.id)}" title="${esc(p.path || lbl)} · Double-click to rename · Right-click for options">
               <span class="chi-proj-tab-name">${esc(lbl)}</span>
-              ${p.dirty ? '<span class="chi-proj-dot"></span>' : ''}
               ${multi ? `<button type="button" class="chi-proj-tab-x" data-pclose="${esc(p.id)}" title="Close Project"><i class="ph ph-x"></i></button>` : ''}
             </div>
           `;

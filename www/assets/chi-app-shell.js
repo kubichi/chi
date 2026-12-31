@@ -1095,7 +1095,8 @@
       // Ensure hovering other File items closes open submenus cleanly
       const closeAllSubs = () => {
         menu.querySelectorAll('.tl-ctx-item.sub-open').forEach((el) => el.classList.remove('sub-open'));
-        if (tl._ctxSubmenuEl) {
+        if (typeof tl._closeSubmenusFrom === 'function') tl._closeSubmenusFrom(0);
+        else if (tl._ctxSubmenuEl) {
           tl._ctxSubmenuEl.remove();
           tl._ctxSubmenuEl = null;
         }
@@ -1107,36 +1108,14 @@
       depsBtn.id = 'chi-menu-dependencies';
       depsBtn.className = 'tl-ctx-item has-submenu';
       depsBtn.innerHTML = `<span>Dependencies</span><i class="ph ph-caret-right" style="font-size:12px; opacity:0.75;"></i>`;
-      const buildDepsSubmenu = () => {
-        const sub = document.createElement('div');
-        sub.className = 'tl-context-menu tl-ctx-submenu';
-        const actions = [
-          { label: 'Collect Files...', fn: () => tl.openCollectFilesModal?.() },
-          { sep: true },
-          { label: 'Remove Unused Footage', fn: () => tl.removeUnusedFootage?.() },
-          { label: 'Consolidate All Footage', fn: () => tl.consolidateAllFootage?.() },
-          { label: 'Find Missing Footage', fn: () => tl.findMissingFootage?.() },
-        ];
-        for (const a of actions) {
-          if (a.sep) {
-            const s = document.createElement('div');
-            s.className = 'tl-ctx-sep';
-            sub.appendChild(s);
-            continue;
-          }
-          const b = document.createElement('button');
-          b.type = 'button';
-          b.className = 'tl-ctx-item';
-          b.innerHTML = `<span>${esc(a.label)}</span>`;
-          b.onclick = (ev) => {
-            ev.stopPropagation();
-            tl.closeContextMenu();
-            a.fn();
-          };
-          sub.appendChild(b);
-        }
-        return sub;
-      };
+      const buildDepsSubmenu = () => ([
+        { label: 'Collect Files...', action: () => tl.openCollectFilesModal?.() },
+        { label: 'Package Project (.chi with Footage)...', action: () => tl.packageProjectZip?.() },
+        { sep: true },
+        { label: 'Remove Unused Footage', action: () => tl.removeUnusedFootage?.() },
+        { label: 'Consolidate All Footage', action: () => tl.consolidateAllFootage?.() },
+        { label: 'Find Missing Footage', action: () => tl.findMissingFootage?.() },
+      ]);
       const openDepsSub = () => {
         closeAllSubs();
         depsBtn.classList.add('sub-open');
@@ -1234,6 +1213,37 @@
       const missing = (this.mediaBin || []).filter((m) => m && m.kind !== 'paint' && m.kind !== 'image' && !m.isSolid && !m.path);
       this.showToast?.(missing.length ? `${missing.length} unlinked item${missing.length === 1 ? '' : 's'}` : 'All footage linked', 1800);
       return missing.length;
+    };
+
+    tl.packageProjectZip = async function (outPathOverride = null) {
+      const projLabel = (this.customProjectName || this.getProjectDisplayName?.() || this.comp?.name || 'ChiProject').replace(/\.chi$/i, '');
+      this.showToast?.('Packaging project (.chi)...', 2600);
+      try {
+        const res = await fetch('/api/project/package', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectName: projLabel,
+            projectData: this.serializeProject(),
+            sourceProjectPath: this.currentProjectPath || null,
+            scope: 'all',
+            outPath: outPathOverride || undefined,
+          }),
+        });
+        const out = await res.json();
+        if (out?.cancelled) return out;
+        if (out?.ok) {
+          const mb = ((out.archiveBytes || 0) / 1048576).toFixed(1);
+          const missNote = out.missingCount > 0 ? ` (${out.missingCount} missing)` : '';
+          showSaveNotification(`Packaged ${out.packagedCount} file${out.packagedCount === 1 ? '' : 's'} · ${mb} MB${missNote}`);
+          return out;
+        }
+        this.showToast?.(`Package failed: ${out?.error || 'error'}`, 3000);
+        return out;
+      } catch (err) {
+        this.showToast?.(`Package failed: ${err?.message || err}`, 3000);
+        return { ok: false, error: err?.message || String(err) };
+      }
     };
 
     tl.openCollectFilesModal = function () {
@@ -1750,15 +1760,27 @@
             }
           }
 
-          const fr = await fetch(`/api/export/frame?id=${encodeURIComponent(sid)}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/octet-stream' },
-            body: rgba,
-          });
-          if (!fr.ok) {
-            const err = await fr.json().catch(() => ({}));
-            throw new Error(err.error || `Frame ${f} upload failed`);
+          // CRITICAL (Electron 33 / Chromium 130): Use XMLHttpRequest + reused Uint8Array to avoid
+          // fetch() binary POST leak (~16.4 MB per 1080p frame / ~66 MB per 4K frame -> OOM on long exports!).
+          if (!this._exportUploadBuf || this._exportUploadBuf.byteLength !== rgba.byteLength) {
+            this._exportUploadBuf = new Uint8Array(rgba.byteLength);
           }
+          this._exportUploadBuf.set(rgba);
+          await new Promise((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', `/api/export/frame?id=${encodeURIComponent(sid)}`);
+            xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+            xhr.onload = () => {
+              if (xhr.status >= 200 && xhr.status < 300) resolve();
+              else {
+                let msg = `Frame ${f} upload failed (${xhr.status})`;
+                try { const j = JSON.parse(xhr.responseText); if (j?.error) msg = j.error; } catch {}
+                reject(new Error(msg));
+              }
+            };
+            xhr.onerror = () => reject(new Error(`Frame ${f} network error`));
+            xhr.send(this._exportUploadBuf);
+          });
 
           const pct = ((f + 1) / totalFrames) * 95;
           const elapsed = (performance.now() - t0) / 1000;
@@ -1773,6 +1795,7 @@
         if (fin && fin.ok) {
           const mb = (fin.fileSize / (1024 * 1024)).toFixed(2);
           onProgress?.(100, `Done (${mb} MB, ${fin.framesWritten} frames)`);
+          try { const s = new Audio('/api/chi/export-done-sound'); s.volume = 0.45; s.play().catch(() => {}); } catch {}
         } else {
           onProgress?.(0, `Error: ${fin?.error || 'Export failed'}`);
         }
@@ -1784,6 +1807,7 @@
         return { ok: false, error: err.message };
       } finally {
         this._isExporting = false;
+        this._exportUploadBuf = null;
         exportCanvas.width = 1;
         exportCanvas.height = 1;
         this.comp.bgColor = origBgColor;

@@ -2401,14 +2401,84 @@
       }
     };
 
+    let maximizedPanelId = null;
+    let lastFocusedPanelId = 'comp';
+    const trackPanelFromEl = (target) => {
+      if (!target || typeof target.closest !== 'function') return null;
+      const tab = target.closest('.chi-pane-tab[data-tab-pid]');
+      if (tab?.dataset?.tabPid) return tab.dataset.tabPid;
+      const stack = target.closest('.chi-stack-item');
+      const slot = stack?.querySelector('.chi-subpanel[data-panel-id]');
+      if (slot?.dataset?.panelId) return slot.dataset.panelId;
+      const fw = target.closest('.chi-float-win[data-float-panel]');
+      if (fw?.dataset?.floatPanel) return fw.dataset.floatPanel;
+      const pane = target.closest('.chi-dock-pane[data-gid]');
+      if (pane?.dataset?.gid) {
+        const g = findGroupById(layout.root, pane.dataset.gid);
+        if (g?.active) return g.active;
+      }
+      return null;
+    };
+    ws.addEventListener('pointerover', (e) => {
+      const pid = trackPanelFromEl(e.target);
+      if (pid && PANEL_DEFS[pid]) lastFocusedPanelId = pid;
+    }, { passive: true });
+    ws.addEventListener('mousedown', (e) => {
+      const pid = trackPanelFromEl(e.target);
+      if (pid && PANEL_DEFS[pid]) lastFocusedPanelId = pid;
+    }, { passive: true });
+
+    const toggleMaximizePanel = (pid = null) => {
+      const target = pid || lastFocusedPanelId || 'comp';
+      if (maximizedPanelId) {
+        maximizedPanelId = null;
+        renderLayout();
+        tl.resizeCompCanvas?.(false);
+        tl.requestCompRender?.();
+        tl.showToast?.('Restored workspace', 1100);
+        return false;
+      }
+      if (!PANEL_DEFS[target] || !isPanelInWorkspace(target)) return false;
+      maximizedPanelId = target;
+      renderLayout();
+      tl.resizeCompCanvas?.(false);
+      tl.requestCompRender?.();
+      tl.showToast?.(`Maximized ${PANEL_DEFS[target].title} (Alt+M)`, 1200);
+      return true;
+    };
+    tl.toggleMaximizeActivePanel = toggleMaximizePanel;
+    window.addEventListener('keydown', (e) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (e.code !== 'KeyM' && (e.key || '').toLowerCase() !== 'm') return;
+      const tag = (e.target?.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return;
+      if (!tl.isOpen || document.querySelector('.tl-modal-backdrop')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      toggleMaximizePanel();
+    }, true);
+
     const renderLayout = () => {
       // Park all panel elements safely before rebuilding split DOM so no event listeners/children are destroyed!
       for (const pid of ALL_PANEL_IDS) {
         parkEl.appendChild(panelEls[pid]);
       }
       splitRoot.innerHTML = '';
-      splitRoot.appendChild(buildNodeDom(layout.root));
-      renderFloatingWindows();
+      if (maximizedPanelId && PANEL_DEFS[maximizedPanelId] && isPanelInWorkspace(maximizedPanelId)) {
+        splitRoot.appendChild(buildNodeDom({
+          type: 'group',
+          id: '__maximized__',
+          mode: 'tabs',
+          tabs: [maximizedPanelId],
+          active: maximizedPanelId,
+          openStacked: [maximizedPanelId],
+        }));
+        floatLayer.innerHTML = '';
+      } else {
+        maximizedPanelId = null;
+        splitRoot.appendChild(buildNodeDom(layout.root));
+        renderFloatingWindows();
+      }
       syncTopbarButtons();
       refreshSubPanels();
       if (isPanelVisible('inspector')) tl.renderFxDrawer?.();

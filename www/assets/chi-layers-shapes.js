@@ -2018,8 +2018,12 @@
               if (drew) { drewAnyLayer = true; return; }
             }
 
-            // Zero-Copy Direct Hardware Video Blit Fast-Path during live playback (skips redundant layerCanvas bounce -> 2x faster plain video; paused path preserves lastFrameCanvas for flicker-free scrubbing!)
-            if (this.isPlaying && !this._isBgCachingRender && canDirectBlend && !cam2DXform && clip.kind === 'video' && !hasFx && !hasColor && !hasTrans && !hasMaskMatte && !clip.isAdjustmentLayer) {
+            // Zero-Copy Direct Hardware Video Blit Fast-Path during live uncached forward playback
+            // (MUST bypass whenever AE sequential caching, Rust video decode, reverse, or freeze-frame is active —
+            // otherwise it blits the un-seeked Chromium <video> stuck at t=0 and freezes every cached frame!)
+            const effRevFast = Boolean(this._renderEffectiveReversed) !== Boolean(clip.reversed);
+            const useRustVidFast = Boolean(this.chiEngine?.shouldUseRustVideo?.(clip, effRevFast));
+            if (this.isPlaying && !this._isBgCachingRender && !this._aeCachingPass && !useRustVidFast && !clip.reversed && !clip.freezeFrame && canDirectBlend && !cam2DXform && clip.kind === 'video' && !hasFx && !hasColor && !hasTrans && !hasMaskMatte && !clip.isAdjustmentLayer) {
               const v = this.ensureClipMediaElement(clip);
               if (v && v.readyState >= 2 && v.videoWidth > 0 && !v.seeking) {
                 const sw = v.videoWidth, sh = v.videoHeight;
@@ -3075,6 +3079,27 @@
           } else {
             insertNode(crNode, null);
             insertNode(d3Node, null);
+          }
+        } else if (!isAudio && clip) {
+          // Minimal default: show only active CR / 3D / Parent badges when collapsed
+          const crActive = clip.kind === 'precomp' && clip.continuouslyRasterize === true;
+          if (crActive) {
+            const bCr = document.createElement('button');
+            bCr.type = 'button';
+            bCr.className = 'tl-tbtn chi-cr-btn on-cr';
+            bCr.title = 'Collapse Transformations (On)';
+            bCr.innerHTML = '<i class="ph ph-sun"></i>';
+            bCr.onclick = (e) => { e.stopPropagation(); e.currentTarget.blur(); this.pushUndo(); clip.continuouslyRasterize = false; this.renderTracks(); this.requestCompRender(); };
+            ctrls.appendChild(bCr);
+          }
+          if (clip.is3D) {
+            const b3 = document.createElement('button');
+            b3.type = 'button';
+            b3.className = 'tl-tbtn chi-3d-btn on-3d';
+            b3.title = '3D Layer (On)';
+            b3.innerHTML = '<i class="ph ph-cube"></i>';
+            b3.onclick = (e) => { e.stopPropagation(); e.currentTarget.blur(); this.pushUndo(); clip.is3D = false; this.sync3DToolbarVisibility?.(); this.renderTracks(); this.requestCompRender(); };
+            ctrls.appendChild(b3);
           }
         }
 
